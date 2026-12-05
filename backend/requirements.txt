@@ -1,0 +1,7 @@
+# FinCrew AI — Phase 1 Backend Requirements (100% Free & Open Source)
+fastapi>=0.115.0
+uvicorn>=0.30.0
+yfinance>=0.2.40
+pandas>=2.2.0
+feedparser>=6.0.10
+requests>=2.31.0
