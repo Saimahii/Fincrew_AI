@@ -1151,23 +1151,39 @@ export const FinCrewProvider = ({ children }) => {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         stream.getTracks().forEach(track => track.stop());
       }
+      wakeWordActiveRef.current = true;
       setMicPermissionGranted(true);
       setWakeWordActive(true);
       setWakeWordStatus('🟢 Mic Connected: Say "Hey Finley"');
-      speakFinley("Microphone connected! You can now say 'Hey Finley' or ask your market questions.");
-      startWakeWordRecognition();
+      // Start wake-word recognition cleanly AFTER the confirmation prompt finishes speaking
+      // so TTS echo suppression never collides with initial SpeechRecognition startup.
+      Promise.resolve(
+        speakFinley("Microphone connected! You can now say 'Hey Finley' or ask your market questions.")
+      ).finally(() => {
+        if (wakeWordActiveRef.current && !wakeListeningRunningRef.current) {
+          startWakeWordRecognition();
+        }
+      });
     } catch (e) {
       console.log("Microphone permission denied:", e);
       setWakeWordStatus("⚠️ Mic blocked. Please allow mic access in your browser address bar.");
     }
   };
 
-  // Single-Shot Direct Push-to-Talk Mic (restored exactly as before)
+  // Single-Shot Direct Push-to-Talk Mic (pauses continuous wake-word mic so Chrome never aborts)
   const triggerPushToTalk = () => {
     sound.playWakeChime();
     if (typeof window === 'undefined' || (!('webkitSpeechRecognition' in window) && !('SpeechRecognition' in window))) {
       handleSpokenQuery("Explain the key findings for this asset.");
       return;
+    }
+
+    // Stop Finley speech and temporarily pause continuous wake-word recognizer so Chrome
+    // does not abort the single-shot Push-to-Talk SpeechRecognition session.
+    stopSpeech();
+    if (wakeRecognitionRef.current) {
+      try { wakeRecognitionRef.current.stop(); } catch (e) {}
+      wakeListeningRunningRef.current = false;
     }
 
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1179,27 +1195,52 @@ export const FinCrewProvider = ({ children }) => {
     setIsListening(true);
     setWakeWordStatus('🎙️ Listening to your voice...');
 
+    let gotResult = false;
     recognizer.onresult = (event) => {
+      gotResult = true;
       const transcript = event.results[0][0].transcript;
       setLiveHeardTranscript(transcript);
       setIsListening(false);
       handleSpokenQuery(transcript);
     };
 
-    recognizer.onerror = () => {
+    recognizer.onerror = (e) => {
       setIsListening(false);
-      setWakeWordStatus(wakeWordActive ? '🟢 Listening for "Hey Finley"' : 'Ready');
+      const errCode = e?.error || 'unknown';
+      if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+        setMicPermissionGranted(false);
+        setWakeWordStatus('⚠️ Mic blocked. Allow microphone in browser address bar.');
+      } else if (errCode === 'audio-capture') {
+        setWakeWordStatus('⚠️ No microphone detected.');
+      } else if (errCode === 'network') {
+        setWakeWordStatus('⚠️ Speech network error (use Chrome/Edge directly over HTTPS).');
+      } else if (errCode === 'no-speech') {
+        setWakeWordStatus('🎙️ No speech heard — try again.');
+      } else {
+        setWakeWordStatus(wakeWordActiveRef.current ? '🟢 Listening for "Hey Finley"...' : 'Ready');
+      }
     };
 
     recognizer.onend = () => {
       setIsListening(false);
+      if (wakeWordActiveRef.current && !isSpeakingRef.current && !gotResult) {
+        setTimeout(() => {
+          if (wakeWordActiveRef.current && !isSpeakingRef.current && !wakeListeningRunningRef.current) {
+            startWakeWordRecognition();
+          }
+        }, 350);
+      }
     };
 
-    try {
-      recognizer.start();
-    } catch (e) {
-      setIsListening(false);
-    }
+    // Brief 120ms handoff delay after stopping wakeRecognitionRef so Chrome releases the mic cleanly
+    setTimeout(() => {
+      try {
+        recognizer.start();
+      } catch (e) {
+        setIsListening(false);
+        setWakeWordStatus('⚠️ Mic busy — please click Push-to-Talk again.');
+      }
+    }, 120);
   };
 
   // Continuous Wake-Word Recognition Engine ("Hey Finley" — supports both 1-breath & 2-step commands)
@@ -1296,6 +1337,9 @@ export const FinCrewProvider = ({ children }) => {
         setWakeWordStatus('⚠️ Mic blocked. Allow microphone in browser address bar.');
       } else if (e.error === 'audio-capture') {
         setWakeWordStatus('⚠️ No microphone detected.');
+      } else if (e.error === 'network') {
+        wakeListeningRunningRef.current = false;
+        setWakeWordStatus('⚠️ Speech network error (use Chrome/Edge directly over HTTPS).');
       }
     };
 
