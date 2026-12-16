@@ -9,6 +9,7 @@ vaderSentiment>=3.3.2
 fpdf2>=2.7.9
 requests>=2.31.0
 sqlalchemy>=2.0.0
+psycopg[binary]>=3.2.0
 psycopg2-binary>=2.9.9
 slowapi>=0.1.9
 pytest>=8.0.0
