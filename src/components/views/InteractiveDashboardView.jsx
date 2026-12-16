@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
   BarChart3, 
   TrendingUp, 
@@ -15,9 +15,10 @@ import { sound } from '../../utils/soundEffects';
 import { SpotlightCard } from '../ui/SpotlightCard';
 import { AnimatedCounter } from '../ui/AnimatedCounter';
 import { buildChartSeries } from '../../utils/chartBuilder';
+import { ENV } from '../../config/env';
 
 export const InteractiveDashboardView = () => {
-  const { tickerData, activeTicker, confidenceScore, retryLoopActive } = useFinCrew();
+  const { tickerData, activeTicker, confidenceScore, retryLoopActive, isLiveConnected } = useFinCrew();
 
   const [timeframe, setTimeframe] = useState('1M');
   const [showSMA50, setShowSMA50] = useState(true);
@@ -26,8 +27,32 @@ export const InteractiveDashboardView = () => {
   
   const [revenueGrowthSim, setRevenueGrowthSim] = useState(18);
   const [marginDeltaSim, setMarginDeltaSim] = useState(2.5);
+  const [monteCarlo, setMonteCarlo] = useState(null);
+  const [mcLoading, setMcLoading] = useState(false);
 
   const svgContainerRef = useRef(null);
+
+  // Fetch genuine NumPy Monte Carlo GBM forecast from backend for the active ticker
+  useEffect(() => {
+    let cancelled = false;
+    setMcLoading(true);
+    fetch(`${ENV.API_BASE_URL}/api/forecast/${encodeURIComponent(activeTicker)}?days=90&simulations=500`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled) {
+          setMonteCarlo(data && data.hasSufficientHistory ? data : null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setMonteCarlo(null);
+      })
+      .finally(() => {
+        if (!cancelled) setMcLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTicker, isLiveConnected]);
 
   const { data: chartData, isLiveHistory } = useMemo(
     () => buildChartSeries(tickerData, timeframe),
@@ -168,7 +193,7 @@ export const InteractiveDashboardView = () => {
             </h2>
             <p className="text-xs text-zinc-400 font-sans mt-0.5">
               {isLiveHistory
-                ? `Authentic ${chartData.length}-session historical series fetched via yfinance & vectorized Pandas TA.`
+                ? `Authentic ${chartData.length}-session historical series fetched via yfinance & vectorized Pandas.`
                 : 'Backend offline — displaying deterministic fallback trend anchored to last verified price.'}
             </p>
           </div>
@@ -221,7 +246,7 @@ export const InteractiveDashboardView = () => {
           ) : (
             <span>Move cursor over graph for interactive magnetic inspection</span>
           )}
-          <span className="text-[10px] text-zinc-500 font-mono hidden sm:inline">Engine: Pandas TA + yfinance</span>
+          <span className="text-[10px] text-zinc-500 font-mono hidden sm:inline">Engine: Pandas + NumPy + yfinance</span>
         </div>
 
         {/* Interactive Magnetic SVG Chart */}
@@ -369,49 +394,90 @@ export const InteractiveDashboardView = () => {
       {/* Two Column Grid: Multi-Agent Telemetry & Interactive Scenario Simulator */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         
-        {/* 1. Multi-Agent Telemetry */}
+        {/* 1. Multi-Agent Telemetry (Real Backend Measured Latencies) */}
         <SpotlightCard className="p-6 space-y-4">
           <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
             <h3 className="text-xs font-bold font-mono uppercase tracking-wider text-slate-200 flex items-center gap-2">
               <Cpu className="w-4 h-4 text-amber-400" />
               Multi-Agent Orchestration Telemetry
             </h3>
-            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-mono bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-              CrewAI Core: Active
+            <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono border ${
+              isLiveConnected
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+            }`}>
+              {isLiveConnected ? 'Finley Orchestrator: Live' : 'Backend Offline'}
             </span>
           </div>
 
           <div className="space-y-3">
-            {[
-              { name: 'Market Researcher', task: 'RSS News Ingestion', latency: '240ms', status: 'Optimal', color: 'text-amber-300' },
-              { name: 'Data Analyst', task: 'Pandas TA Math Engine', latency: '18ms', status: 'Optimal', color: 'text-blue-300' },
-              { name: 'Fact-Checker', task: 'Cross-Validation Heuristics', latency: '45ms', status: retryLoopActive ? 'Looping' : 'Optimal', color: retryLoopActive ? 'text-rose-400' : 'text-amber-400' },
-              { name: 'Continuous Watcher', task: 'Lightweight Delta Polling', latency: '110ms', status: '24/7 Radar', color: 'text-purple-300' },
-              { name: 'Finley Voice Companion', task: 'Speech-to-Text & TTS Narration', latency: '65ms', status: 'Listening', color: 'text-emerald-300' },
-            ].map((agent, idx) => (
-              <div key={idx} className="p-3 rounded-xl bg-black/60 border border-zinc-800 flex items-center justify-between text-xs font-mono">
-                <div>
-                  <span className={`font-bold ${agent.color} block`}>{agent.name}</span>
-                  <span className="text-[10px] text-zinc-400">{agent.task}</span>
-                </div>
-                <div className="text-right">
-                  <span className="text-slate-200 font-bold block">{agent.latency}</span>
-                  <span className="text-[10px] text-emerald-400">{agent.status}</span>
-                </div>
+            {Array.isArray(tickerData.agentTelemetry) && tickerData.agentTelemetry.length > 0 ? (
+              tickerData.agentTelemetry.map((agent, idx) => {
+                const colorMap = {
+                  researcher: 'text-amber-300',
+                  analyst: 'text-blue-300',
+                  factchecker: retryLoopActive ? 'text-rose-400' : 'text-amber-400',
+                  bull: 'text-emerald-300',
+                  bear: 'text-rose-300',
+                  writer: 'text-cyan-300',
+                  watcher: 'text-purple-300',
+                };
+                return (
+                  <div key={idx} className="p-3 rounded-xl bg-black/60 border border-zinc-800 flex items-center justify-between text-xs font-mono">
+                    <div>
+                      <span className={`font-bold ${colorMap[agent.agentId] || 'text-amber-300'} block`}>{agent.agent}</span>
+                      <span className="text-[10px] text-zinc-400">{agent.task}</span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-slate-200 font-bold block">{agent.latencyMs}ms</span>
+                      <span className="text-[10px] text-emerald-400">{retryLoopActive && agent.agentId === 'factchecker' ? 'Looping' : agent.status}</span>
+                    </div>
+                  </div>
+                );
+              })
+            ) : (
+              <div className="p-4 rounded-xl bg-black/60 border border-zinc-800 text-xs font-mono text-zinc-400 text-center">
+                Connect backend &amp; click <strong className="text-amber-300">Run Pipeline</strong> to measure real per-agent execution latencies.
               </div>
-            ))}
+            )}
           </div>
         </SpotlightCard>
 
-        {/* 2. Interactive Scenario Simulator & Price Target Forecast */}
+        {/* 2. Interactive Scenario Simulator & Real NumPy Monte Carlo GBM Forecast */}
         <SpotlightCard className="p-6 space-y-4">
           <div className="flex items-center justify-between pb-2 border-b border-zinc-800">
             <h3 className="text-xs font-bold font-mono uppercase tracking-wider text-amber-300 flex items-center gap-2">
               <Sliders className="w-4 h-4 text-amber-400" />
-              Scenario Simulator & Target Forecast
+              Scenario Simulator &amp; Monte Carlo GBM
             </h3>
-            <span className="text-[10px] font-mono text-zinc-400">Monte-Carlo Projections</span>
+            <span className="text-[10px] font-mono text-zinc-400">
+              {monteCarlo ? `${monteCarlo.simulations} Paths • ${monteCarlo.horizonDays}D` : mcLoading ? 'Simulating...' : 'Offline Sensitivity'}
+            </span>
           </div>
+
+          {monteCarlo && (
+            <div className="grid grid-cols-3 gap-2 text-center font-mono">
+              <div className="p-2.5 rounded-xl bg-rose-950/20 border border-rose-500/30">
+                <span className="text-[9px] text-rose-300 uppercase block">P10 Bear (90D)</span>
+                <span className="text-xs font-extrabold text-slate-100">{currencySymbol}{monteCarlo.p10Target.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-amber-950/25 border border-amber-500/40">
+                <span className="text-[9px] text-amber-300 uppercase block">P50 Median</span>
+                <span className="text-xs font-extrabold text-amber-200">{currencySymbol}{monteCarlo.p50Target.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-emerald-950/20 border border-emerald-500/30">
+                <span className="text-[9px] text-emerald-300 uppercase block">P90 Bull (90D)</span>
+                <span className="text-xs font-extrabold text-slate-100">{currencySymbol}{monteCarlo.p90Target.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span>
+              </div>
+            </div>
+          )}
+
+          {monteCarlo && (
+            <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 px-2.5 py-1.5 rounded-lg bg-black/60 border border-zinc-800">
+              <span>Annualized Vol: <strong className="text-blue-300">{monteCarlo.annualizedVolatilityPct}%</strong></span>
+              <span>Upside Prob: <strong className="text-emerald-400">{monteCarlo.upsideProbabilityPct}%</strong></span>
+            </div>
+          )}
 
           <div className="space-y-2">
             <div className="flex justify-between text-xs font-mono">

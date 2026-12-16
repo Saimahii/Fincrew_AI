@@ -1,30 +1,70 @@
-# Logs
-logs
+# ============================================================
+# FinCrew AI — Production .gitignore
+# ============================================================
+
+# Environment & secrets (NEVER commit real API keys or DB URLs)
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+
+# Python virtual environments & caches
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local SQLite database files
+*.db
+*.db-journal
+*.db-wal
+*.sqlite
+*.sqlite3
+backend/fincrew.db
+
+# Node / Vite build & dependency artifacts
+node_modules/
+dist/
+dist-ssr/
+*.local
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
-lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
-*.local
+# Automated browser QA & test output artifacts
+test-results/
+playwright-report/
+docs/
 
-# Environment files (keep API keys private)
-.env
-.env.*
-!.env.example
-backend/.env
-__pycache__/
-*.pyc
+# Local academic reports, research papers, and internal docs (keep README.md & DEPLOYMENT.md in Git)
+Project_Report/
+Research_Paper/
+paper/
+FINCREW_QA.md
+FINLEY_ASSISTANT.md
+*.doc
+*.docx
+*.ppt
+*.pptx
+*.pdf
+*.xlsx
 
-# Editor directories and files
+# OS & Editor files
+.DS_Store
+Thumbs.db
 .vscode/*
 !.vscode/extensions.json
-.idea
-.DS_Store
+.idea/
 *.suo
 *.ntvs*
 *.njsproj

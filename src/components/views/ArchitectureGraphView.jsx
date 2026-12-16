@@ -4,16 +4,16 @@ import { SpotlightCard } from '../ui/SpotlightCard';
 
 export const ArchitectureGraphView = () => {
   const openSourceStack = [
-    { component: 'Orchestration Framework', tool: 'CrewAI / AutoGen', cost: 'Free, Open-Source' },
-    { component: 'LLM Reasoning Engine', tool: 'Google Gemini API (Free Tier) / Ollama Llama 3 (Local)', cost: 'Zero-Cost Free Tier' },
-    { component: 'Market & Price Data', tool: 'yfinance (Yahoo Finance SDK)', cost: 'Free Open-Source' },
-    { component: 'News & Sentiment', tool: 'Google News RSS + Feedparser / NewsAPI', cost: 'Free Tier' },
-    { component: 'Sentiment Scoring', tool: 'VADER / TextBlob (Python Local)', cost: 'Free Offline' },
-    { component: 'Math & Technical KPIs', tool: 'Pandas, NumPy, Matplotlib', cost: 'Free Open-Source' },
-    { component: 'Report Generation', tool: 'fpdf2 / ReportLab', cost: 'Free Open-Source' },
-    { component: 'Speech-to-Text (STT)', tool: 'OpenAI Whisper (Local / faster-whisper)', cost: 'Free Offline' },
-    { component: 'Text-to-Speech (TTS)', tool: 'edge-tts / pyttsx3 / Coqui TTS', cost: 'Free Microsoft Voices' },
-    { component: 'Event Bus', tool: 'Python asyncio.Queue / Redis', cost: 'Free Self-Hosted' },
+    { component: 'Multi-Agent Orchestrator', tool: 'Custom Python Agents + FastAPI (asyncio.gather)', cost: 'Free, Open-Source' },
+    { component: 'LLM Reasoning Engine', tool: 'Google Gemini API + Grounded Rule-Based Fallback', cost: 'Free Tier / $0 Fallback' },
+    { component: 'Database & Persistence', tool: 'SQLAlchemy ORM (SQLite Local / Neon PostgreSQL)', cost: 'Free Tier' },
+    { component: 'Market & Price Data', tool: 'yfinance (Yahoo Finance 6M OHLCV & Fundamentals)', cost: 'Free Open-Source' },
+    { component: 'News & Sentiment', tool: 'Google News RSS + feedparser + VADER + Financial Lexicon', cost: 'Free Open-Source' },
+    { component: 'Quant & Monte Carlo', tool: 'Pandas (RSI-14, 50-DMA) + NumPy Monte Carlo GBM', cost: 'Free Open-Source' },
+    { component: 'Report Generation', tool: 'fpdf2 (Server PDF) + Markdown & Print HTML', cost: 'Free Open-Source' },
+    { component: 'Voice Engine (STT & TTS)', tool: 'Browser Web Speech API + Multi-Persona Chunked TTS', cost: 'Free Browser Native' },
+    { component: 'Event Bus & Streaming', tool: 'Python asyncio.Queue + Server-Sent Events (SSE)', cost: 'Free Built-in' },
+    { component: '3D Stage & Frontend', tool: 'React 19 + Vite + Three.js + Tailwind CSS', cost: 'Free Open-Source' },
   ];
 
   return (

@@ -6,6 +6,12 @@ constructs ticker-specific Bull/Bear points grounded strictly in real exchange m
 
 from typing import List, Dict, Any
 
+try:
+    from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
+    _VADER_ANALYZER = SentimentIntensityAnalyzer()
+except ImportError:
+    _VADER_ANALYZER = None
+
 POSITIVE_LEXICON = {
     "surge", "surges", "rally", "rallies", "gain", "gains", "beat", "beats", "record",
     "growth", "profit", "bullish", "upgrade", "upgrades", "outperform", "strong",
@@ -39,12 +45,26 @@ def analyze_headline_sentiment(headlines: List[str], rsi: float = 50.0, dma_spre
             elif word in NEGATIVE_LEXICON:
                 neg_hits += 1
 
-    # News polarity score centered at 50
+    # News polarity score centered at 50 (Financial Lexicon + VADER hybrid when available)
     total_hits = pos_hits + neg_hits
     if total_hits > 0:
-        news_score = 50.0 + ((pos_hits - neg_hits) / total_hits) * 35.0
+        lexicon_score = 50.0 + ((pos_hits - neg_hits) / total_hits) * 35.0
     else:
-        news_score = 52.0
+        lexicon_score = 52.0
+
+    vader_compound = None
+    scorer_name = "Financial Lexicon"
+    if _VADER_ANALYZER is not None and headlines:
+        compounds = [_VADER_ANALYZER.polarity_scores(title)["compound"] for title in headlines if title]
+        if compounds:
+            vader_compound = round(sum(compounds) / len(compounds), 3)
+            vader_score = 50.0 + (vader_compound * 40.0)
+            news_score = (lexicon_score * 0.55) + (vader_score * 0.45)
+            scorer_name = "VADER + Financial Lexicon"
+        else:
+            news_score = lexicon_score
+    else:
+        news_score = lexicon_score
 
     # Technical momentum alignment score centered at 50
     tech_score = 50.0 + ((rsi - 50.0) * 0.45) + max(-15.0, min(15.0, dma_spread_pct * 1.5))
@@ -62,6 +82,8 @@ def analyze_headline_sentiment(headlines: List[str], rsi: float = 50.0, dma_spre
     return {
         "score": blended,
         "news_score": round(news_score, 1),
+        "vader_compound": vader_compound,
+        "scorer": scorer_name,
         "positive_hits": pos_hits,
         "negative_hits": neg_hits,
         "label": label,

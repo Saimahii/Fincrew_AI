@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef } from 'react';
 import {
   Briefcase,
   TrendingUp,
@@ -32,6 +32,8 @@ export const PaperTradingView = () => {
   const [quantity, setQuantity] = useState(5);
   const [feedback, setFeedback] = useState(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
 
   const unitPrice = parsePriceNumber(tickerData.price);
   const isINR = String(tickerData.price || '').includes('₹');
@@ -79,10 +81,18 @@ export const PaperTradingView = () => {
     return { usdEquity, usdPnL, inrEquity, inrPnL };
   }, [enrichedHoldings]);
 
-  const handleOrderSubmit = (e) => {
+  const handleOrderSubmit = async (e) => {
     e.preventDefault();
-    const res = executePaperTrade(orderSide, quantity, activeTicker);
-    setFeedback(res);
+    if (submittingRef.current) return;
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    try {
+      const res = await executePaperTrade(orderSide, quantity, activeTicker);
+      setFeedback(res);
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
+    }
   };
 
   const quickPresets = ['NIFTY', 'RELIANCE', 'NVDA', 'TSLA', 'AAPL', 'BTC'];
@@ -333,13 +343,16 @@ export const PaperTradingView = () => {
 
             <button
               type="submit"
-              className={`w-full py-3 rounded-xl font-extrabold font-mono text-xs tracking-wider transition-all shadow-lg ${
+              disabled={isSubmitting}
+              className={`w-full py-3 rounded-xl font-extrabold font-mono text-xs tracking-wider transition-all shadow-lg disabled:opacity-50 disabled:cursor-not-allowed ${
                 orderSide === 'BUY'
                   ? 'bg-gradient-to-r from-emerald-400 to-emerald-600 text-slate-950 hover:from-emerald-300 hover:to-emerald-500'
                   : 'bg-gradient-to-r from-rose-500 to-rose-700 text-white hover:from-rose-400 hover:to-rose-600'
               }`}
             >
-              EXECUTE SIMULATED {orderSide} ({quantity || 0} {tickerData.symbol})
+              {isSubmitting
+                ? `EXECUTING ${orderSide}...`
+                : `EXECUTE SIMULATED ${orderSide} (${quantity || 0} ${tickerData.symbol})`}
             </button>
           </form>
 
@@ -416,8 +429,8 @@ export const PaperTradingView = () => {
                         </td>
                         <td className="py-3 text-right">
                           <button
-                            onClick={() => {
-                              const res = executePaperTrade('SELL', pos.qty, pos.symbol);
+                            onClick={async () => {
+                              const res = await executePaperTrade('SELL', pos.qty, pos.symbol);
                               setFeedback(res);
                             }}
                             className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-[10px] font-bold"

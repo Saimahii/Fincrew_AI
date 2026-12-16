@@ -13,6 +13,7 @@ const PERSONA_PROFILES = {
 
 let activeSessionId = 0;
 let activeKeepAlive = null;
+let activeUtterance = null; // Prevent Chrome GC from silently killing in-flight SpeechSynthesisUtterance
 
 /**
  * Splits long text into natural sentence chunks (<= 175 chars) so Chromium's
@@ -71,6 +72,7 @@ const pickVoiceForPersona = (persona, voicesList) => {
 
 export const stopAllSpeech = () => {
   activeSessionId += 1;
+  activeUtterance = null;
   if (activeKeepAlive) {
     clearInterval(activeKeepAlive);
     activeKeepAlive = null;
@@ -165,16 +167,18 @@ export const speakPersonaAsync = (
 
       const chunkText = chunks[chunkIdx++];
       const utterance = new SpeechSynthesisUtterance(chunkText);
+      activeUtterance = utterance;
       utterance.rate = profile.rate;
       utterance.pitch = profile.pitch;
       if (selectedVoice) utterance.voice = selectedVoice;
 
-      // Safety watchdog timer per chunk in case browser drops onend event
-      const maxChunkMs = Math.max(7000, chunkText.length * 115);
+      // Generous watchdog timer per chunk so slower natural voices are never cut off mid-sentence
+      const maxChunkMs = Math.max(15000, chunkText.length * 165);
       let chunkSettled = false;
       const watchdog = setTimeout(() => {
         if (!chunkSettled) {
           chunkSettled = true;
+          activeUtterance = null;
           speakNextChunk();
         }
       }, maxChunkMs);
@@ -183,6 +187,7 @@ export const speakPersonaAsync = (
         clearTimeout(watchdog);
         if (!chunkSettled) {
           chunkSettled = true;
+          activeUtterance = null;
           setTimeout(speakNextChunk, 120);
         }
       };
@@ -191,6 +196,7 @@ export const speakPersonaAsync = (
         clearTimeout(watchdog);
         if (!chunkSettled) {
           chunkSettled = true;
+          activeUtterance = null;
           if (activeSessionId !== mySessionId) {
             cleanupAndResolve(false);
           } else {

@@ -1,0 +1,36 @@
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: fincrew-backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      BACKEND_HOST: "0.0.0.0"
+      PORT: "8000"
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.6-flash}"
+    volumes:
+      - fincrew_sqlite_data:/app
+    restart: unless-stopped
+
+  frontend:
+    image: node:20-alpine
+    container_name: fincrew-frontend
+    working_dir: /app
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0 --port 5173"
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_BASE_URL: "http://127.0.0.1:8000"
+      VITE_DEFAULT_TICKER: "${VITE_DEFAULT_TICKER:-NIFTY}"
+    volumes:
+      - .:/app
+      - /app/node_modules
+    depends_on:
+      - backend
+
+volumes:
+  fincrew_sqlite_data:

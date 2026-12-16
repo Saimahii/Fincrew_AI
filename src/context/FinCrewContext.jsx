@@ -1,8 +1,21 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import { sound } from '../utils/soundEffects';
-import { exportInvestmentMemoMarkdown } from '../utils/exportReport';
+import { exportInvestmentMemoMarkdown, exportInvestmentMemoHTML } from '../utils/exportReport';
 import { ENV } from '../config/env';
 import { speakPersonaAsync as engineSpeakAsync, stopAllSpeech } from '../utils/voiceEngine';
+import { STRICT_WAKE_REGEX, routeFinleyRequest } from '../utils/finleyRouter';
+import {
+  TOUR_STORAGE_KEY,
+  createTourState,
+  getCurrentTourStep,
+  tourNext,
+  tourBack,
+  tourRepeat,
+  tourPause,
+  tourResume,
+  tourExit,
+} from '../utils/guidedTour';
+import { deriveFinleyStatus } from '../utils/finleyStatus';
 
 const FinCrewContext = createContext();
 
@@ -223,6 +236,8 @@ export const FinCrewProvider = ({ children }) => {
   const [isLiveConnected, setIsLiveConnected] = useState(false);
   const [backendLatencyMs, setBackendLatencyMs] = useState(null);
   const [hasGeminiKey, setHasGeminiKey] = useState(false);
+  const [geminiModel, setGeminiModel] = useState('gemini-3.6-flash');
+  const [databaseDialect, setDatabaseDialect] = useState(null);
   const [isCheckingBackend, setIsCheckingBackend] = useState(false);
 
   // Paper Trading Simulated Portfolio State (Dual-Currency USD & INR, persisted in localStorage)
@@ -274,10 +289,220 @@ export const FinCrewProvider = ({ children }) => {
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [activeSpeakerPersona, setActiveSpeakerPersona] = useState('finley');
   const [debateAutoStartSignal, setDebateAutoStartSignal] = useState(0);
+  const [pendingConfirmation, setPendingConfirmation] = useState(null);
   const [finleyText, setFinleyText] = useState("Hey! I'm Finley. Click 'Test Voice' or say 'Hey Finley' to talk with me.");
   const [isListening, setIsListening] = useState(false);
+  const [isThinking, setIsThinking] = useState(false);
+  const [lastFallbackState, setLastFallbackState] = useState({ active: false, reason: null });
   const [audioLevel, setAudioLevel] = useState(0.2);
   const [voiceMuted, setVoiceMuted] = useState(false);
+
+  const finleyStatus = deriveFinleyStatus({ isListening, isThinking, isSpeaking });
+
+  // Phase C: Persistent Finley Chat Memory & Last Discussed Ticker (survives page reload)
+  const DEFAULT_WELCOME_MESSAGE = {
+    id: 'welcome',
+    sender: 'finley',
+    text: "Hey! I'm Finley, your FinCrew AI companion. Ask me anything about your active stock, technicals, or the Bull/Bear debate!",
+    time: 'Just now',
+    model: 'FinCrew Live Engine',
+    isWelcome: true,
+  };
+
+  const [chatMessages, setChatMessages] = useState(() => {
+    try {
+      const saved = localStorage.getItem('fincrew_finley_chat_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed.slice(-60);
+      }
+    } catch (e) {}
+    return [DEFAULT_WELCOME_MESSAGE];
+  });
+
+  const [lastDiscussedSymbol, setLastDiscussedSymbol] = useState(() => {
+    try {
+      return localStorage.getItem('fincrew_last_symbol_v1') || 'NIFTY';
+    } catch (e) {
+      return 'NIFTY';
+    }
+  });
+
+  const chatMessagesRef = useRef(chatMessages);
+  chatMessagesRef.current = chatMessages;
+  const lastDiscussedSymbolRef = useRef(lastDiscussedSymbol);
+  lastDiscussedSymbolRef.current = lastDiscussedSymbol;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('fincrew_finley_chat_v1', JSON.stringify(chatMessages.slice(-60)));
+    } catch (e) {}
+  }, [chatMessages]);
+
+  useEffect(() => {
+    try {
+      if (lastDiscussedSymbol) localStorage.setItem('fincrew_last_symbol_v1', lastDiscussedSymbol);
+    } catch (e) {}
+  }, [lastDiscussedSymbol]);
+
+  // Hydrate persisted Finley chat history from SQLite/PostgreSQL backend on mount
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch(`${ENV.API_BASE_URL}/api/finley/history?limit=60`);
+        if (!res.ok || !active) return;
+        const data = await res.json();
+        if (Array.isArray(data.messages) && data.messages.length > 0) {
+          setChatMessages([DEFAULT_WELCOME_MESSAGE, ...data.messages]);
+          if (data.lastSymbol) {
+            setLastDiscussedSymbol(data.lastSymbol);
+          }
+        }
+      } catch (e) {}
+    })();
+    return () => { active = false; };
+  }, []);
+
+  const persistLocalTurnToBackend = async (msgObj) => {
+    try {
+      await fetch(`${ENV.API_BASE_URL}/api/finley/history`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sender: msgObj.sender === 'finley' ? 'finley' : 'user',
+          text: msgObj.text,
+          model: msgObj.model || null,
+          toolUsed: msgObj.toolUsed || null,
+          screenData: msgObj.screenData || null,
+          usedFallback: Boolean(msgObj.usedFallback),
+          fallbackReason: msgObj.fallbackReason || null,
+          symbol: msgObj.symbol || null,
+        }),
+      });
+    } catch (e) {}
+  };
+
+  const clearChatHistory = async () => {
+    setChatMessages([DEFAULT_WELCOME_MESSAGE]);
+    setLastDiscussedSymbol(activeTicker);
+    try {
+      localStorage.removeItem('fincrew_finley_chat_v1');
+    } catch (e) {}
+    try {
+      await fetch(`${ENV.API_BASE_URL}/api/finley/history`, { method: 'DELETE' });
+    } catch (e) {}
+  };
+
+  // Phase D: Scripted Guided Tour State (0 Gemini Calls, Read-Only Demonstrations)
+  const [tourState, setTourState] = useState(null);
+  const tourStateRef = useRef(tourState);
+  tourStateRef.current = tourState;
+
+  const [showFirstTimeTourPrompt, setShowFirstTimeTourPrompt] = useState(() => {
+    try {
+      return !localStorage.getItem(TOUR_STORAGE_KEY);
+    } catch (e) {
+      return false;
+    }
+  });
+
+  const markTourSeen = (status = 'seen') => {
+    setShowFirstTimeTourPrompt(false);
+    try {
+      localStorage.setItem(TOUR_STORAGE_KEY, status);
+    } catch (e) {}
+  };
+
+  const applyTourStepView = (step, { speak = true } = {}) => {
+    if (!step) return;
+    setIsZenMode(false);
+    if (step.view) {
+      setActiveView(step.view);
+    }
+    if (step.view === '3d') {
+      setCameraFocus('core');
+    }
+    addEvent(4, 'Guided Tour', `Showing ${step.title} (scripted, 0 Gemini calls)`, 'info');
+    if (speak && step.spokenScript) {
+      speakFinley(step.spokenScript);
+    }
+  };
+
+  const startTour = (scope = 'all', { speak = true } = {}) => {
+    markTourSeen('started');
+    const nextState = createTourState(scope);
+    setTourState(nextState);
+    tourStateRef.current = nextState;
+    const step = getCurrentTourStep(nextState);
+    applyTourStepView(step, { speak });
+    return step;
+  };
+
+  const nextTourStep = ({ speak = true } = {}) => {
+    const { state: nextState, completed } = tourNext(tourStateRef.current);
+    setTourState(nextState);
+    tourStateRef.current = nextState;
+    if (completed || !nextState) {
+      markTourSeen('completed');
+      stopSpeech();
+      return { completed: true, step: null, stepIndex: 0, total: 0 };
+    }
+    const step = getCurrentTourStep(nextState);
+    applyTourStepView(step, { speak });
+    return { completed: false, step, stepIndex: nextState.stepIndex, total: nextState.steps.length };
+  };
+
+  const prevTourStep = ({ speak = true } = {}) => {
+    const { state: prevState, atStart } = tourBack(tourStateRef.current);
+    setTourState(prevState);
+    tourStateRef.current = prevState;
+    const step = getCurrentTourStep(prevState);
+    applyTourStepView(step, { speak });
+    return { atStart, step, stepIndex: prevState ? prevState.stepIndex : 0, total: prevState ? prevState.steps.length : 0 };
+  };
+
+  const repeatTourStep = ({ speak = true } = {}) => {
+    const repeated = tourRepeat(tourStateRef.current);
+    setTourState(repeated);
+    tourStateRef.current = repeated;
+    const step = getCurrentTourStep(repeated);
+    applyTourStepView(step, { speak });
+    return { step, stepIndex: repeated ? repeated.stepIndex : 0, total: repeated ? repeated.steps.length : 0 };
+  };
+
+  const pauseTour = (reason = 'user') => {
+    const paused = tourPause(tourStateRef.current, reason);
+    setTourState(paused);
+    tourStateRef.current = paused;
+    if (reason === 'user') {
+      stopSpeech();
+    }
+    return paused;
+  };
+
+  const resumeTour = ({ speak = true } = {}) => {
+    const resumed = tourResume(tourStateRef.current);
+    setTourState(resumed);
+    tourStateRef.current = resumed;
+    const step = getCurrentTourStep(resumed);
+    applyTourStepView(step, { speak });
+    return { step, stepIndex: resumed ? resumed.stepIndex : 0, total: resumed ? resumed.steps.length : 0 };
+  };
+
+  const exitTour = () => {
+    const exited = tourExit();
+    setTourState(exited);
+    tourStateRef.current = exited;
+    markTourSeen('exited');
+    stopSpeech();
+  };
+
+  const dismissFirstTimeTour = () => {
+    markTourSeen('skipped');
+  };
+
+  const activeTourStep = getCurrentTourStep(tourState);
 
   // "Hey Finley" Wake-Word Engine State
   const [wakeWordActive, setWakeWordActive] = useState(true);
@@ -286,6 +511,9 @@ export const FinCrewProvider = ({ children }) => {
   const [liveHeardTranscript, setLiveHeardTranscript] = useState('');
   
   const wakeRecognitionRef = useRef(null);
+  const wakeListeningRunningRef = useRef(false);
+  const wakeAwakeUntilRef = useRef(0);
+  const wakeCommandBufferRef = useRef('');
   const isSpeakingRef = useRef(false);
   const voiceMutedRef = useRef(false);
 
@@ -296,17 +524,33 @@ export const FinCrewProvider = ({ children }) => {
   const [eventLogs, setEventLogs] = useState([
     { id: 1, time: '12:00:01', phase: 1, agent: 'Finley Core', message: 'FinCrew Live Market Bridge connected (yfinance + RSS + Voice Engine Active).', type: 'success' },
     { id: 2, time: '12:00:02', phase: 1, agent: 'Market Researcher', message: 'Live Google News RSS feed subscribed.', type: 'ready' },
-    { id: 3, time: '12:00:02', phase: 1, agent: 'Data Analyst', message: 'Real-time Pandas TA engine calculating RSI(14) & 50-DMA.', type: 'ready' },
+    { id: 3, time: '12:00:02', phase: 1, agent: 'Data Analyst', message: 'Real-time Pandas quantitative engine calculating RSI(14) & 50-DMA.', type: 'ready' },
     { id: 4, time: '12:00:03', phase: 1, agent: 'Fact-Checker', message: 'Zero-hallucination verification engine active.', type: 'ready' },
   ]);
 
-  const addEvent = (phase, agent, message, type = 'info') => {
+  const addEvent = (phase, agent, message, type = 'info', latencyMs = null) => {
     const now = new Date();
     const timeStr = now.toTimeString().split(' ')[0];
     setEventLogs(prev => [
-      { id: Date.now() + Math.random(), time: timeStr, phase, agent, message, type },
+      { id: Date.now() + Math.random(), time: timeStr, phase, agent, message, type, latencyMs },
       ...prev.slice(0, 40)
     ]);
+  };
+
+  // Sync persisted Paper Trading portfolio from FastAPI + SQLAlchemy backend
+  const fetchPortfolioFromBackend = async () => {
+    try {
+      const res = await fetch(`${ENV.API_BASE_URL}/api/portfolio`);
+      if (res.ok) {
+        const data = await res.json();
+        setPaperPortfolio({
+          cashUSD: Number(data.cashUSD ?? DEFAULT_PORTFOLIO.cashUSD),
+          cashINR: Number(data.cashINR ?? DEFAULT_PORTFOLIO.cashINR),
+          holdings: data.holdings || {},
+          tradeHistory: Array.isArray(data.tradeHistory) ? data.tradeHistory : []
+        });
+      }
+    } catch (e) {}
   };
 
   // Ping FastAPI Backend Health & Measure Latency
@@ -325,18 +569,21 @@ export const FinCrewProvider = ({ children }) => {
         setIsLiveConnected(true);
         setBackendLatencyMs(latency);
         setHasGeminiKey(Boolean(data.has_gemini_key || localStorage.getItem('fincrew_gemini_key') || ENV.GEMINI_API_KEY));
+        if (data.gemini_model) setGeminiModel(data.gemini_model);
+        if (data.database_dialect) setDatabaseDialect(data.database_dialect);
         if (!silent) {
-          addEvent(1, 'Live Bridge', `FastAPI Backend online at :8000 (${latency}ms latency). Syncing live quotes...`, 'success');
+          addEvent(1, 'Live Bridge', `FastAPI Backend online (${latency}ms latency, DB: ${data.database_dialect || 'sqlite'}). Syncing live quotes...`, 'success', latency);
           fetchLiveMarketData(activeTicker);
+          fetchPortfolioFromBackend();
         }
         setIsCheckingBackend(false);
-        return { ok: true, latency, hasGemini: Boolean(data.has_gemini_key) };
+        return { ok: true, latency, hasGemini: Boolean(data.has_gemini_key), geminiModel: data.gemini_model };
       }
     } catch (e) {
       setIsLiveConnected(false);
       setBackendLatencyMs(null);
       if (!silent) {
-        addEvent(1, 'Live Bridge', 'Backend offline at :8000. Running in Local Heuristic Fallback Mode.', 'alert');
+        addEvent(1, 'Live Bridge', 'Backend offline. Running in Local Heuristic Fallback Mode.', 'alert');
       }
     }
     setIsCheckingBackend(false);
@@ -352,8 +599,8 @@ export const FinCrewProvider = ({ children }) => {
     return Number.isFinite(parsed) ? parsed : 0;
   };
 
-  // Execute Simulated Paper Trade (BUY / SELL) at verified live market price
-  const executePaperTrade = (side, quantity, symbolOverride = null) => {
+  // Execute Simulated Paper Trade (BUY / SELL) — persisted to backend DB when online, localStorage fallback offline
+  const executePaperTrade = async (side, quantity, symbolOverride = null) => {
     const qty = Number(quantity);
     if (!Number.isFinite(qty) || qty <= 0) {
       sound.playAlert();
@@ -373,6 +620,42 @@ export const FinCrewProvider = ({ children }) => {
     const walletKey = isINR ? 'cashINR' : 'cashUSD';
     const orderTotal = unitPrice * qty;
     const normalizedSide = String(side).toUpperCase();
+
+    // Try authoritative FastAPI + SQLAlchemy backend first
+    try {
+      const res = await fetch(`${ENV.API_BASE_URL}/api/portfolio/trade`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          side: normalizedSide,
+          symbol: sym,
+          quantity: qty,
+          unitPrice,
+          name: asset.name,
+          currency
+        })
+      });
+      const body = await res.json();
+      if (res.ok && body.portfolio) {
+        setPaperPortfolio({
+          cashUSD: Number(body.portfolio.cashUSD ?? DEFAULT_PORTFOLIO.cashUSD),
+          cashINR: Number(body.portfolio.cashINR ?? DEFAULT_PORTFOLIO.cashINR),
+          holdings: body.portfolio.holdings || {},
+          tradeHistory: Array.isArray(body.portfolio.tradeHistory) ? body.portfolio.tradeHistory : []
+        });
+        sound.playSuccess();
+        addEvent(4, 'Paper Broker', body.message, 'success');
+        return { ok: true, message: body.message };
+      }
+      if (!res.ok) {
+        sound.playAlert();
+        const errMsg = body.detail || 'Order rejected by server.';
+        addEvent(4, 'Paper Broker', `Order Rejected: ${errMsg}`, 'alert');
+        return { ok: false, message: errMsg };
+      }
+    } catch (e) {
+      // Backend offline — fall through cleanly to localStorage execution
+    }
 
     if (normalizedSide === 'BUY') {
       if (paperPortfolio[walletKey] < orderTotal) {
@@ -477,10 +760,50 @@ export const FinCrewProvider = ({ children }) => {
     return { ok: false, message: 'Invalid order side.' };
   };
 
-  const resetPaperPortfolio = () => {
+  const resetPaperPortfolio = async () => {
+    try {
+      const res = await fetch(`${ENV.API_BASE_URL}/api/portfolio/reset`, { method: 'POST' });
+      if (res.ok) {
+        const body = await res.json();
+        if (body.portfolio) {
+          setPaperPortfolio({
+            cashUSD: Number(body.portfolio.cashUSD ?? DEFAULT_PORTFOLIO.cashUSD),
+            cashINR: Number(body.portfolio.cashINR ?? DEFAULT_PORTFOLIO.cashINR),
+            holdings: body.portfolio.holdings || {},
+            tradeHistory: Array.isArray(body.portfolio.tradeHistory) ? body.portfolio.tradeHistory : []
+          });
+          sound.playWhoosh();
+          addEvent(4, 'Paper Broker', 'Simulated portfolio reset in database ($100,000 USD & ₹10,00,000 INR).', 'info');
+          return;
+        }
+      }
+    } catch (e) {}
     setPaperPortfolio(DEFAULT_PORTFOLIO);
     sound.playWhoosh();
     addEvent(4, 'Paper Broker', 'Simulated portfolio reset to $100,000 USD & ₹10,00,000 INR.', 'info');
+  };
+
+  // Download institutional PDF Executive Memorandum from backend (falls back to print-ready HTML if offline)
+  const downloadPdfMemo = async (symbolOverride = null) => {
+    const sym = (symbolOverride || activeTicker).toUpperCase().trim();
+    try {
+      const res = await fetch(`${ENV.API_BASE_URL}/api/report/${sym}/pdf`);
+      if (res.ok) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `FinCrew_${sym}_Executive_Memo.pdf`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        addEvent(2, 'Report Writer', `Downloaded institutional PDF memorandum for ${sym}.`, 'success');
+        return true;
+      }
+    } catch (e) {}
+    exportInvestmentMemoHTML(currentTickerData, confidenceScore, bullScore, bearScore);
+    return false;
   };
 
   // Fetch Live Real Market Data from backend server
@@ -511,9 +834,64 @@ export const FinCrewProvider = ({ children }) => {
 
   const currentTickerData = tickerStore[activeTicker] || TICKER_DATA[activeTicker] || generateDynamicTickerData(activeTicker);
 
-  // Auto-check backend health & fetch live data on mount
+  // Stream live multi-agent pipeline via backend SSE (asyncio.Queue), falling back to REST / local cache
+  const streamOrchestratedPipeline = (symbol) => {
+    const upper = symbol.toUpperCase().trim();
+    const startTime = performance.now();
+
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
+      return fetchLiveMarketData(upper);
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const es = new EventSource(`${ENV.API_BASE_URL}/api/pipeline/stream/${upper}`);
+
+      const finishWithFallback = async () => {
+        if (settled) return;
+        settled = true;
+        try { es.close(); } catch (e) {}
+        const fallbackData = await fetchLiveMarketData(upper);
+        resolve(fallbackData);
+      };
+
+      const timeoutId = setTimeout(finishWithFallback, 15000);
+
+      es.addEventListener('agent', (evt) => {
+        try {
+          const item = JSON.parse(evt.data);
+          addEvent(item.phase || 1, item.agent || 'Agent', item.message || '', item.type || 'agent', item.latencyMs ?? null);
+        } catch (e) {}
+      });
+
+      es.addEventListener('complete', (evt) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeoutId);
+        try { es.close(); } catch (e) {}
+        try {
+          const liveData = JSON.parse(evt.data);
+          const latency = Math.max(1, Math.round(performance.now() - startTime));
+          setTickerStore(prev => ({ ...prev, [upper]: liveData }));
+          setIsLiveConnected(true);
+          setBackendLatencyMs(latency);
+          resolve(liveData);
+        } catch (e) {
+          fetchLiveMarketData(upper).then(resolve);
+        }
+      });
+
+      es.addEventListener('error', () => {
+        clearTimeout(timeoutId);
+        finishWithFallback();
+      });
+    });
+  };
+
+  // Auto-check backend health, load persisted portfolio & fetch live data on mount
   useEffect(() => {
     checkBackendHealth(true);
+    fetchPortfolioFromBackend();
     fetchLiveMarketData(activeTicker);
   }, []);
 
@@ -610,372 +988,153 @@ export const FinCrewProvider = ({ children }) => {
     return () => clearInterval(interval);
   }, [isSpeaking, isListening]);
 
-  // Handle Spoken Queries & Complete Voice Command Navigation
-  const handleSpokenQuery = async (queryText) => {
-    const cleanQuery = queryText.replace(/^(hey|hi|ok|hello|yo)?\s*(finley|finly|findley|finally|finely|phindley|fin\s*ley|fin\s*lee|fin\s*lay|friendly|fenly)[,\s]*/i, '').trim();
+  // Unified Finley Brain (Phase A + B + C + D + E): Shared by both Voice ("Hey Finley") and Chat Drawer
+  const processFinleyInput = async (queryText, { source = 'voice', speak = true } = {}) => {
     setIsListening(false);
-    setWakeWordStatus('Analyzing command...');
-    
-    if (!cleanQuery) {
-      const greeting = `Hey there! I'm Finley. You can ask me to run the pipeline, switch views, full screen, or analyze ${currentTickerData.symbol}!`;
-      addEvent(4, 'Finley Voice', greeting, 'agent');
-      speakFinley(greeting);
-      return;
+    if (source === 'chat' && isSpeakingRef.current) {
+      stopSpeech();
+    }
+    setIsThinking(true);
+    setWakeWordStatus('Thinking...');
+
+    const trimmed = String(queryText || '').trim();
+    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    // Capture recent conversation history BEFORE appending the current turn
+    const recentHistory = chatMessagesRef.current
+      .filter((m) => !m.isWelcome)
+      .slice(-10);
+
+    let userMsgObj = null;
+    if (trimmed) {
+      addEvent(4, source === 'chat' ? 'User Chat Input' : 'User Spoken Command', `"${trimmed}"`, 'voice');
+      userMsgObj = {
+        id: Date.now() + Math.random(),
+        sender: 'user',
+        text: trimmed,
+        time: nowTime,
+        symbol: lastDiscussedSymbolRef.current || activeTicker,
+      };
+      setChatMessages((prev) => [...prev.slice(-59), userMsgObj]);
     }
 
-    addEvent(4, 'User Spoken Command', `"${cleanQuery}"`, 'voice');
-    const lower = cleanQuery.toLowerCase();
-
-    // === 0. HELP & VOICE COMMANDS GUIDE ===
-    if (lower.includes('show commands') || lower.includes('voice commands') || lower.includes('what can i say') || lower.includes('help me') || lower.includes('command list')) {
-      setIsVoiceGuideOpen(true);
-      const guideReply = "Here is the Voice Command Guide. You can tell me to switch tabs, change assets, control the camera, run the pipeline, or explain financial metrics!";
-      addEvent(4, 'Finley Voice', guideReply, 'agent');
-      speakFinley(guideReply);
-      return;
-    }
-    if (lower.includes('close commands') || lower.includes('hide commands') || lower.includes('close guide')) {
-      setIsVoiceGuideOpen(false);
-      speakFinley("Voice commands guide closed.");
-      return;
-    }
-
-    // === 0.5 COMPOUND COMMAND PARSING (MULTI-ACTION IN ONE UTTERANCE) ===
-    const assetAliases = {
-      'nifty': 'NIFTY',
-      'nifty 50': 'NIFTY',
-      'reliance': 'RELIANCE',
-      'tesla': 'TSLA',
-      'tsla': 'TSLA',
-      'nvidia': 'NVDA',
-      'nvda': 'NVDA',
-      'apple': 'AAPL',
-      'aapl': 'AAPL',
-      'bitcoin': 'BTC',
-      'btc': 'BTC',
-      'ethereum': 'ETH',
-      'eth': 'ETH',
-      'solana': 'SOL',
-      'sol': 'SOL',
-      'tcs': 'TCS',
-      'infosys': 'INFY',
-      'infy': 'INFY',
-      'hdfc': 'HDFCBANK',
-      'tata motors': 'TATAMOTORS',
-      'tatamotors': 'TATAMOTORS'
-    };
-
-    let targetTicker = null;
-    for (const [alias, sym] of Object.entries(assetAliases)) {
-      if (lower.includes(alias)) {
-        targetTicker = sym;
-        break;
-      }
-    }
-
-    // Chained: Switch ticker + Run pipeline
-    if (targetTicker && (lower.includes('run pipeline') || lower.includes('analyze') || lower.includes('start analysis'))) {
-      speakFinley(`Switching to ${targetTicker} and executing full autonomous pipeline.`);
-      handleTickerChange(targetTicker);
-      return;
-    }
-
-    // Chained: Switch ticker + View navigation (with live data sync)
-    if (targetTicker && (lower.includes('phase 1') || lower.includes('verification'))) {
-      setActiveTicker(targetTicker);
-      fetchLiveMarketData(targetTicker);
-      setActiveView('phase1');
-      speakFinley(`Switched to ${targetTicker} and opened Phase 1 Verification.`);
-      return;
-    }
-    if (targetTicker && (lower.includes('phase 2') || lower.includes('debate'))) {
-      setActiveTicker(targetTicker);
-      fetchLiveMarketData(targetTicker);
-      setActiveView('phase2');
-      speakFinley(`Switched to ${targetTicker} and opened Phase 2 Debate Arena.`);
-      return;
-    }
-    if (targetTicker && (lower.includes('phase 3') || lower.includes('watcher'))) {
-      setActiveTicker(targetTicker);
-      fetchLiveMarketData(targetTicker);
-      setActiveView('phase3');
-      speakFinley(`Switched to ${targetTicker} and opened Phase 3 Watcher Studio.`);
-      return;
-    }
-    if (targetTicker && (lower.includes('chart') || lower.includes('analytics'))) {
-      setActiveTicker(targetTicker);
-      fetchLiveMarketData(targetTicker);
-      setActiveView('charts');
-      speakFinley(`Switched to ${targetTicker} and opened Technical Analytics.`);
-      return;
-    }
-    if (targetTicker && (lower.includes('trade') || lower.includes('portfolio') || lower.includes('paper'))) {
-      setActiveTicker(targetTicker);
-      fetchLiveMarketData(targetTicker);
-      setActiveView('trade');
-      speakFinley(`Switched to ${targetTicker} and opened the Paper Trading terminal.`);
-      return;
-    }
-
-    // === 0.75 VOICE PAPER TRADING EXECUTION ("buy 5 shares", "sell 2 shares") ===
-    const tradeMatch = lower.match(/\b(buy|sell)\s+(\d+(?:\.\d+)?)\s*(?:shares?|units?|stocks?|coins?)?/i);
-    if (tradeMatch) {
-      const side = tradeMatch[1].toUpperCase();
-      const qty = parseFloat(tradeMatch[2]);
-      const tradeSymbol = targetTicker || activeTicker;
-      if (targetTicker && targetTicker !== activeTicker) {
-        setActiveTicker(targetTicker);
-        await fetchLiveMarketData(targetTicker);
-      }
-      const result = executePaperTrade(side, qty, tradeSymbol);
-      setActiveView('trade');
-      speakFinley(result.ok ? `Paper trade executed! ${result.message}` : `Order could not be completed. ${result.message}`);
-      return;
-    }
-
-    // === 0.85 EXPORT REPORT & CONNECTION CHECK COMMANDS ===
-    if (lower.includes('export report') || lower.includes('download report') || lower.includes('export memo') || lower.includes('download memo')) {
-      sound.playSuccess();
-      exportInvestmentMemoMarkdown(currentTickerData, confidenceScore, bullScore, bearScore);
-      const exportMsg = `Exported verified executive investment memo for ${currentTickerData.symbol}.`;
-      addEvent(4, 'Finley Export', exportMsg, 'success');
-      speakFinley(exportMsg);
-      return;
-    }
-
-    if (lower.includes('check connection') || lower.includes('check backend') || lower.includes('backend status') || lower.includes('server status')) {
-      const health = await checkBackendHealth(false);
-      const statusMsg = health.ok
-        ? `Backend live bridge is online with ${health.latency} milliseconds latency. Live market quotes are active.`
-        : `Local FastAPI backend is offline. Running safely in client-side fallback mode.`;
-      speakFinley(statusMsg);
-      return;
-    }
-
-    // === 1. NAVIGATION & TAB SWITCHING COMMANDS ===
-    if (lower.includes('3d stage') || lower.includes('3d view') || lower.includes('go home') || lower.includes('main stage') || lower.includes('back to stage')) {
-      setActiveView('3d');
-      speakFinley("Switched to the 3D Interactive Stage.");
-      return;
-    }
-    if (lower.includes('phase 1') || lower.includes('verification') || lower.includes('fact check workbench') || lower.includes('show verification')) {
-      setActiveView('phase1');
-      speakFinley("Opening Phase 1 Verification Workbench.");
-      return;
-    }
-    if (lower.includes('start live debate') || lower.includes('start debate') || lower.includes('begin debate') || lower.includes('run debate')) {
-      if (targetTicker && targetTicker !== activeTicker) {
-        setActiveTicker(targetTicker);
-        await fetchLiveMarketData(targetTicker);
-      }
-      setActiveView('phase2');
-      setDebateAutoStartSignal((s) => s + 1);
-      return;
-    }
-
-    if (lower.includes('phase 2') || lower.includes('debate arena') || lower.includes('bull vs bear') || lower.includes('show debate')) {
-      setActiveView('phase2');
-      speakFinley("Opening Phase 2 Bull versus Bear Debate Arena. Click Start Live Debate whenever you're ready!");
-      return;
-    }
-    if (lower.includes('phase 3') || lower.includes('watcher studio') || lower.includes('24/7 watcher') || lower.includes('show watcher')) {
-      setActiveView('phase3');
-      speakFinley("Opening Phase 3 24/7 Watcher Radar Studio.");
-      return;
-    }
-    if (lower.includes('charts') || lower.includes('analytics') || lower.includes('forecast') || lower.includes('monte carlo') || lower.includes('show charts')) {
-      setActiveView('charts');
-      speakFinley("Opening Analytics, Technical Charts, and Monte Carlo Forecast.");
-      return;
-    }
-    if (lower.includes('paper trading') || lower.includes('paper trade') || lower.includes('portfolio') || lower.includes('trading terminal') || lower.includes('open trade')) {
-      setActiveView('trade');
-      speakFinley("Opening Paper Trading and Virtual Portfolio Execution Terminal.");
-      return;
-    }
-    if (lower.includes('architecture') || lower.includes('blueprint') || lower.includes('system design') || lower.includes('show architecture')) {
-      setActiveView('architecture');
-      speakFinley("Opening FinCrew Multi-Agent Architecture Blueprint.");
-      return;
-    }
-
-    // === 2. FULLSCREEN & ZEN MODE COMMANDS ===
-    if (lower.includes('full screen') || lower.includes('fullscreen') || lower.includes('zen mode') || lower.includes('full 3d')) {
-      setIsZenMode(true);
-      speakFinley("Entering 3D Fullscreen Zen Mode. Press Escape or say Exit Fullscreen anytime.");
-      return;
-    }
-    if (lower.includes('exit full screen') || lower.includes('exit fullscreen') || lower.includes('leave full screen') || lower.includes('exit zen')) {
-      setIsZenMode(false);
-      speakFinley("Exited Fullscreen mode.");
-      return;
-    }
-
-    // === 3. 3D CAMERA FOCUS COMMANDS ===
-    if (lower.includes('focus on researcher') || lower.includes('look at researcher') || lower.includes('camera researcher')) {
-      setCameraFocus('researcher');
-      setActiveAgent('researcher');
-      speakFinley("Camera locked onto Market Researcher agent.");
-      return;
-    }
-    if (lower.includes('focus on analyst') || lower.includes('look at analyst') || lower.includes('camera analyst')) {
-      setCameraFocus('analyst');
-      setActiveAgent('analyst');
-      speakFinley("Camera locked onto Quantitative Data Analyst agent.");
-      return;
-    }
-    if (lower.includes('focus on debate') || lower.includes('look at debate') || lower.includes('camera debate')) {
-      setCameraFocus('debate');
-      setActiveAgent('bull');
-      speakFinley("Camera locked onto the Bull versus Bear debate ring.");
-      return;
-    }
-    if (lower.includes('focus on watcher') || lower.includes('look at watcher') || lower.includes('camera watcher')) {
-      setCameraFocus('watcher');
-      setActiveAgent('watcher');
-      speakFinley("Camera locked onto the 24/7 Watcher radar.");
-      return;
-    }
-    if (lower.includes('focus on core') || lower.includes('focus on finley') || lower.includes('reset camera') || lower.includes('center camera')) {
-      setCameraFocus('core');
-      setActiveAgent('finley');
-      speakFinley("Camera centered on Finley Core.");
-      return;
-    }
-
-    // === 4. EXECUTION & SIMULATION COMMANDS ===
-    if (lower.includes('run pipeline') || lower.includes('start analysis') || lower.includes('analyze') || lower.includes('execute pipeline') || lower.includes('run full analysis')) {
-      speakFinley(`Executing full 4-phase autonomous pipeline for ${activeTicker}.`);
-      runFullPipeline(activeTicker);
-      return;
-    }
-    if (lower.includes('simulate shock') || lower.includes('price shock') || lower.includes('trigger alert') || lower.includes('market shock')) {
-      sound.playAlert();
-      const alertMsg = `Simulated price shock triggered! Abnormal delta (+14.8%) detected on ${activeTicker}.`;
-      setMaterialAlert(alertMsg);
-      addEvent(3, 'Watcher Shock', alertMsg, 'alert');
-      speakFinley(alertMsg);
-      return;
-    }
-    if (lower.includes('retry loop') || lower.includes('contradiction') || lower.includes('test retry')) {
-      setRetryLoopActive(true);
-      speakFinley("Phase 1 contradiction loop triggered. Re-verifying filings against exchange records.");
-      setTimeout(() => setRetryLoopActive(false), 3000);
-      return;
-    }
-    if (lower.includes('mute voice') || lower.includes('mute yourself') || lower.includes('be quiet') || lower.includes('silence')) {
-      setVoiceMuted(true);
-      speakFinley("Muting my voice. You can say unmute voice anytime.");
-      return;
-    }
-    if (lower.includes('unmute voice') || lower.includes('unmute')) {
-      setVoiceMuted(false);
-      speakFinley("Voice unmuted! I am back and ready to assist.");
-      return;
-    }
-
-    // === 5. ASSET SWITCHING (BY NAME OR TICKER) ===
-    if (targetTicker && targetTicker !== activeTicker) {
-      speakFinley(`Switching analysis to ${targetTicker}. Fetching real market data.`);
-      handleTickerChange(targetTicker);
-      return;
-    }
-
-    // === 6. FINANCIAL EDUCATION & CORE CONCEPTS ===
-    if (lower.includes('what is rsi') || lower.includes('explain rsi') || lower.includes('relative strength index')) {
-      const rsiExplanation = `RSI stands for Relative Strength Index. It measures price momentum on a scale from 0 to 100. An RSI above 70 indicates the stock may be overbought, while below 30 indicates it is oversold. Currently, ${currentTickerData.symbol}'s RSI is ${currentTickerData.rsi}.`;
-      addEvent(4, 'Finley Voice', rsiExplanation, 'agent');
-      speakFinley(rsiExplanation);
-      return;
-    }
-
-    if (lower.includes('what is pe') || lower.includes('explain pe') || lower.includes('price to earnings') || lower.includes('p/e')) {
-      const peExplanation = `P/E ratio means Price-to-Earnings. It shows how many dollars investors are willing to pay for one dollar of company earnings. A higher P/E reflects high growth expectations, while a lower P/E indicates value. ${currentTickerData.symbol}'s P/E is currently ${currentTickerData.pe}.`;
-      addEvent(4, 'Finley Voice', peExplanation, 'agent');
-      speakFinley(peExplanation);
-      return;
-    }
-
-    if (lower.includes('what is 50-dma') || lower.includes('50 day moving average') || lower.includes('dma') || lower.includes('moving average')) {
-      const dmaExplanation = `The 50-day moving average calculates the average closing price over the last 50 trading days. When the current price is above the 50-DMA, it signals an upward trend. ${currentTickerData.symbol} is trading at ${currentTickerData.price} compared to its 50-DMA of ${currentTickerData.dma50}.`;
-      addEvent(4, 'Finley Voice', dmaExplanation, 'agent');
-      speakFinley(dmaExplanation);
-      return;
-    }
-
-    if (lower.includes('how does the stock market work') || lower.includes('how stock market works') || lower.includes('how to invest')) {
-      const marketExplanation = `The stock market is a public marketplace where investors buy and sell shares of companies. Prices move based on supply and demand, company earnings, and macro economics. In FinCrew, we use zero-hallucination fact checking and opposing Bull vs Bear debate to help you make sound investment decisions.`;
-      addEvent(4, 'Finley Voice', marketExplanation, 'agent');
-      speakFinley(marketExplanation);
-      return;
-    }
-
-    if (lower.includes('what can this project do') || lower.includes('how does fincrew work') || lower.includes('explain project')) {
-      const projectExplanation = `FinCrew AI is an autonomous 4-phase financial intelligence cockpit. Phase 1 pulls live exchange data with zero-hallucination fact-checking. Phase 2 pits an AI Bull against an AI Bear in a moderated debate. Phase 3 monitors price deltas 24/7 with radar alerts. And Phase 4 is me, Finley, your interactive voice companion!`;
-      addEvent(4, 'Finley Voice', projectExplanation, 'agent');
-      speakFinley(projectExplanation);
-      return;
-    }
-
-    // === 7. ASSET SPECIFIC METRICS & FINDINGS ===
-    if (lower.includes('price') || lower.includes('how much') || lower.includes('cost') || lower.includes('trading at')) {
-      const priceReply = `${currentTickerData.name} (${currentTickerData.symbol}) is trading at ${currentTickerData.price}, with a 24-hour change of ${currentTickerData.change}.`;
-      addEvent(4, 'Finley Voice', priceReply, 'agent');
-      speakFinley(priceReply);
-      return;
-    }
-
-    if (lower.includes('bull') || lower.includes('growth') || lower.includes('upside') || lower.includes('buy thesis') || lower.includes('positive')) {
-      const bullReply = `The Bull case for ${currentTickerData.symbol} is: ${currentTickerData.bullPoints[0]} Additionally, ${currentTickerData.bullPoints[1] || ''}`;
-      addEvent(4, 'Finley Voice', bullReply, 'agent');
-      speakFinley(bullReply);
-      return;
-    }
-
-    if (lower.includes('bear') || lower.includes('risk') || lower.includes('downside') || lower.includes('sell risk') || lower.includes('negative')) {
-      const bearReply = `The primary Bear risk for ${currentTickerData.symbol} is: ${currentTickerData.bearPoints[0]} Also consider: ${currentTickerData.bearPoints[1] || ''}`;
-      addEvent(4, 'Finley Voice', bearReply, 'agent');
-      speakFinley(bearReply);
-      return;
-    }
-
-    if (lower.includes('news') || lower.includes('headlines') || lower.includes('what happened')) {
-      const newsReply = `Recent news finding for ${currentTickerData.symbol}: ${currentTickerData.researcherFinding}`;
-      addEvent(4, 'Finley Voice', newsReply, 'agent');
-      speakFinley(newsReply);
-      return;
-    }
-
-    if (lower.includes('fact check') || lower.includes('confidence') || lower.includes('veracity') || lower.includes('verdict')) {
-      const factReply = `Fact-Checker verdict for ${currentTickerData.symbol}: ${currentTickerData.factCheckerVerdict} Veracity score is ${confidenceScore}%.`;
-      addEvent(4, 'Finley Voice', factReply, 'agent');
-      speakFinley(factReply);
-      return;
-    }
-
-    // === 8. BACKEND QUERY (GEMINI 2.0 or SMART LOCAL ENGINE) ===
     try {
-      const res = await fetch(`${ENV.API_BASE_URL}/api/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: cleanQuery,
-          symbol: activeTicker,
-          apiKey: localStorage.getItem('fincrew_gemini_key') || ENV.GEMINI_API_KEY || null
-        })
+      const result = await routeFinleyRequest(trimmed, {
+        activeTicker,
+        lastDiscussedSymbol: lastDiscussedSymbolRef.current || activeTicker,
+        recentHistory,
+        tickerData: currentTickerData,
+        confidenceScore,
+        geminiModel,
+        pendingConfirmation,
+        setPendingConfirmation,
+        clearChatHistory,
+        tourState: tourStateRef.current,
+        startTour,
+        nextTourStep,
+        prevTourStep,
+        repeatTourStep,
+        pauseTour,
+        resumeTour,
+        exitTour,
+        setActiveTickerOnly: (sym) => {
+          setActiveTicker(sym);
+          setLastDiscussedSymbol(sym);
+        },
+        fetchLiveMarketData,
+        runFullPipeline,
+        setActiveView,
+        setIsZenMode,
+        setIsVoiceGuideOpen,
+        setCameraFocus,
+        setActiveAgent,
+        setVoiceMuted,
+        stopSpeech,
+        checkBackendHealth,
+        parsePriceNumber,
+        executePaperTrade,
+        resetPaperPortfolio,
+        downloadPdfMemo,
+        exportMarkdownMemo: () => {
+          sound.playSuccess();
+          exportInvestmentMemoMarkdown(currentTickerData, confidenceScore, bullScore, bearScore);
+        },
+        exportHtmlMemo: () => {
+          sound.playSuccess();
+          exportInvestmentMemoHTML(currentTickerData, confidenceScore, bullScore, bearScore);
+        },
+        triggerAutoDebate: () => setDebateAutoStartSignal((s) => s + 1),
+        triggerSimulatedShock: (sym) => {
+          sound.playAlert();
+          const alertMsg = `Simulated price shock triggered! Abnormal delta (+14.8%) detected on ${sym}.`;
+          setMaterialAlert(alertMsg);
+          addEvent(3, 'Watcher Shock', alertMsg, 'alert');
+        },
+        triggerRetryLoop: () => {
+          setRetryLoopActive(true);
+          setTimeout(() => setRetryLoopActive(false), 3000);
+        },
       });
-      if (res.ok) {
-        const data = await res.json();
-        addEvent(4, 'Finley Voice', data.reply, 'agent');
-        speakFinley(data.reply);
-        return;
-      }
-    } catch (e) {}
 
-    // Fallback response
-    const answer = `For ${currentTickerData.name}, current price is ${currentTickerData.price} with RSI at ${currentTickerData.rsi} and confidence at ${confidenceScore}%. You can ask me to navigate tabs, go fullscreen, or run the pipeline!`;
-    addEvent(4, 'Finley Voice', answer, 'agent');
-    speakFinley(answer);
+      // Update live fallback banner status whenever a backend/Gemini route executes
+      if (result?.usedFallback) {
+        setLastFallbackState({
+          active: true,
+          reason: result.fallbackReason || 'Rule-based fallback active',
+        });
+      } else if (result?.persistedByServer && result?.usedFallback === false) {
+        setLastFallbackState({ active: false, reason: null });
+      }
+
+      const resolvedSym =
+        result?.resolvedSymbol ||
+        result?.screenData?.symbol ||
+        result?.pendingAction?.symbol ||
+        null;
+      if (resolvedSym) {
+        setLastDiscussedSymbol(resolvedSym);
+      }
+
+      if (result?.reply) {
+        addEvent(4, 'Finley', result.reply, 'agent', result.durationMs ?? null);
+        if (!result.skipHistoryPersist) {
+          const finleyMsgObj = {
+            id: Date.now() + Math.random() + 1,
+            sender: 'finley',
+            text: result.reply,
+            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            model: result.model || 'Finley Unified Brain',
+            toolUsed: result.toolUsed || null,
+            screenData: result.screenData || null,
+            usedFallback: Boolean(result.usedFallback),
+            fallbackReason: result.fallbackReason || null,
+            symbol: resolvedSym || lastDiscussedSymbolRef.current || activeTicker,
+          };
+          setChatMessages((prev) => [...prev.slice(-59), finleyMsgObj]);
+
+          // Backend /api/finley/assist already persisted both turns; persist local-router turns too
+          if (!result.persistedByServer) {
+            if (userMsgObj) {
+              persistLocalTurnToBackend({ ...userMsgObj, symbol: finleyMsgObj.symbol });
+            }
+            persistLocalTurnToBackend(finleyMsgObj);
+          }
+        }
+
+        if (speak && !result.silent) {
+          speakFinley(result.spokenReply || result.reply);
+        }
+      }
+      return result;
+    } finally {
+      setIsThinking(false);
+      setWakeWordStatus(wakeWordActiveRef.current ? '🟢 Listening for "Hey Finley"' : 'Ready');
+    }
+  };
+
+  // Voice entry point delegates directly to the unified Finley brain
+  const handleSpokenQuery = async (queryText) => {
+    return processFinleyInput(queryText, { source: 'voice', speak: true });
   };
 
   // Test Speaker Voice Output
@@ -1003,7 +1162,7 @@ export const FinCrewProvider = ({ children }) => {
     }
   };
 
-  // Single-Shot Direct Push-to-Talk Mic
+  // Single-Shot Direct Push-to-Talk Mic (restored exactly as before)
   const triggerPushToTalk = () => {
     sound.playWakeChime();
     if (typeof window === 'undefined' || (!('webkitSpeechRecognition' in window) && !('SpeechRecognition' in window))) {
@@ -1043,15 +1202,17 @@ export const FinCrewProvider = ({ children }) => {
     }
   };
 
-  // Continuous Wake-Word Recognition Engine
+  // Continuous Wake-Word Recognition Engine ("Hey Finley" — supports both 1-breath & 2-step commands)
   const startWakeWordRecognition = () => {
     if (typeof window === 'undefined' || (!('webkitSpeechRecognition' in window) && !('SpeechRecognition' in window))) {
       setWakeWordStatus('Speech Recognition not supported in this browser');
       return;
     }
+    if (wakeListeningRunningRef.current) return;
 
     if (wakeRecognitionRef.current) {
       try { wakeRecognitionRef.current.stop(); } catch (e) {}
+      wakeListeningRunningRef.current = false;
     }
 
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -1061,6 +1222,7 @@ export const FinCrewProvider = ({ children }) => {
     recognizer.lang = 'en-US';
 
     recognizer.onstart = () => {
+      wakeListeningRunningRef.current = true;
       setMicPermissionGranted(true);
       setWakeWordStatus('🟢 Listening for "Hey Finley"...');
     };
@@ -1077,48 +1239,73 @@ export const FinCrewProvider = ({ children }) => {
       if (!latestTranscript) return;
 
       setLiveHeardTranscript(latestTranscript);
-      
-      const wakeRegex = /(hey|hi|ok|hello|yo)?\s*(finley|finly|findley|finally|finely|phindley|fin\s*ley|fin\s*lee|fin\s*lay|friendly|fenly)/i;
 
-      if (wakeRegex.test(latestTranscript)) {
+      const now = Date.now();
+      const hasWakeWord = STRICT_WAKE_REGEX.test(latestTranscript);
+      const isInAwakeWindow = wakeWordTriggeredRef.current || now < wakeAwakeUntilRef.current;
+
+      if (hasWakeWord || isInAwakeWindow) {
         if (!wakeWordTriggeredRef.current) {
           wakeWordTriggeredRef.current = true;
           sound.playWakeChime();
           setIsListening(true);
-          setWakeWordStatus('🎤 Heard "Hey Finley"! Listening to your question...');
+          setWakeWordStatus('🎤 Heard "Hey Finley"! Speak your command...');
           setActiveAgent('finley');
           setCameraFocus('core');
         }
 
-        // Clear any previous debounce timer
+        // Extend awake window so user can pause between "Hey Finley" and their question
+        wakeAwakeUntilRef.current = now + 6000;
+        const commandPart = hasWakeWord
+          ? latestTranscript.replace(/^.*?\b(?:(?:hey|hi|ok|okay|hello|yo)\s+)?(?:finley|finly|finlay|finnley|finlee|findley|phinley|phindley|fin\s+ley|fin\s+lee|fin\s+lay|fenly|fenley)[,:\s]*/i, '').trim()
+          : latestTranscript;
+
+        if (commandPart) {
+          wakeCommandBufferRef.current = commandPart;
+        }
+
         if (wakeTimeoutRef.current) {
           clearTimeout(wakeTimeoutRef.current);
         }
 
-        // Debounce: Wait 1400ms of pause so user can complete their sentence, or if isFinal is true
         const isFinal = event.results[event.results.length - 1].isFinal;
-        const debounceDuration = isFinal ? 300 : 1400;
+        // If user only said "Hey Finley" so far, wait up to 4s for the actual question instead of firing empty!
+        const debounceDuration = wakeCommandBufferRef.current
+          ? (isFinal ? 500 : 1400)
+          : 4000;
 
         wakeTimeoutRef.current = setTimeout(() => {
+          const captured = wakeCommandBufferRef.current.trim();
+          wakeCommandBufferRef.current = '';
           wakeWordTriggeredRef.current = false;
-          if (handleSpokenQueryRef.current) {
-            handleSpokenQueryRef.current(latestTranscript);
+          wakeAwakeUntilRef.current = 0;
+          setIsListening(false);
+          if (captured && handleSpokenQueryRef.current) {
+            handleSpokenQueryRef.current(captured);
+          } else {
+            setWakeWordStatus(wakeWordActiveRef.current ? '🟢 Listening for "Hey Finley"...' : 'Ready');
           }
         }, debounceDuration);
       }
     };
 
     recognizer.onerror = (e) => {
-      if (e.error === 'not-allowed') {
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        wakeListeningRunningRef.current = false;
         setMicPermissionGranted(false);
-        setWakeWordStatus('⚠️ Mic blocked. Click "Enable Mic" to activate.');
+        setWakeWordStatus('⚠️ Mic blocked. Allow microphone in browser address bar.');
+      } else if (e.error === 'audio-capture') {
+        setWakeWordStatus('⚠️ No microphone detected.');
       }
     };
 
     recognizer.onend = () => {
+      wakeListeningRunningRef.current = false;
       if (wakeWordActiveRef.current && !isSpeakingRef.current) {
         setTimeout(() => {
-          try { recognizer.start(); } catch (e) {}
+          if (wakeWordActiveRef.current && !isSpeakingRef.current && !wakeListeningRunningRef.current) {
+            try { recognizer.start(); } catch (e) {}
+          }
         }, 400);
       }
     };
@@ -1126,26 +1313,34 @@ export const FinCrewProvider = ({ children }) => {
     try {
       recognizer.start();
       wakeRecognitionRef.current = recognizer;
-    } catch (e) {}
+    } catch (e) {
+      wakeListeningRunningRef.current = false;
+    }
   };
 
   // Always point ref to latest handleSpokenQuery so wake-word listener never uses stale state
   handleSpokenQueryRef.current = handleSpokenQuery;
 
   useEffect(() => {
-    if (wakeWordActive && micPermissionGranted) {
-      startWakeWordRecognition();
+    if (wakeWordActive && micPermissionGranted && !isSpeaking && !wakeListeningRunningRef.current) {
+      const timer = setTimeout(() => {
+        if (wakeWordActiveRef.current && !isSpeakingRef.current && !wakeListeningRunningRef.current) {
+          startWakeWordRecognition();
+        }
+      }, 350);
+      return () => clearTimeout(timer);
     } else if (!wakeWordActive && wakeRecognitionRef.current) {
       try { wakeRecognitionRef.current.stop(); } catch (e) {}
+      wakeListeningRunningRef.current = false;
     }
-  }, [wakeWordActive, micPermissionGranted]);
+  }, [wakeWordActive, micPermissionGranted, isSpeaking]);
 
-  // Execute full 4-Phase pipeline with continuous, non-cutting voice narration
+  // Execute full 4-Phase pipeline with live backend SSE stream & continuous voice narration
   const runFullPipeline = async (tickerSymbol = activeTicker) => {
     setIsRunningPipeline(true);
 
-    addEvent(1, 'Live Bridge', `Querying real-time exchange feed for [${tickerSymbol}]...`, 'action');
-    const data = await fetchLiveMarketData(tickerSymbol);
+    addEvent(1, 'Live Bridge', `Streaming multi-agent pipeline for [${tickerSymbol}]...`, 'action');
+    const data = await streamOrchestratedPipeline(tickerSymbol);
 
     // === PHASE 1 ===
     setCurrentPhase(1);
@@ -1240,6 +1435,7 @@ export const FinCrewProvider = ({ children }) => {
   const handleTickerChange = (ticker) => {
     const upper = ticker.toUpperCase().trim();
     setActiveTicker(upper);
+    setLastDiscussedSymbol(upper);
     runFullPipeline(upper);
   };
 
@@ -1253,11 +1449,14 @@ export const FinCrewProvider = ({ children }) => {
       isLiveConnected,
       backendLatencyMs,
       hasGeminiKey,
+      geminiModel,
+      databaseDialect,
       isCheckingBackend,
       checkBackendHealth,
       paperPortfolio,
       executePaperTrade,
       resetPaperPortfolio,
+      downloadPdfMemo,
       parsePriceNumber,
       currentPhase,
       setCurrentPhase,
@@ -1298,9 +1497,30 @@ export const FinCrewProvider = ({ children }) => {
       testSpeakerVoice,
       isListening,
       setIsListening,
+      isThinking,
+      finleyStatus,
+      lastFallbackState,
+      setLastFallbackState,
       triggerBargeIn,
       triggerPushToTalk,
       handleSpokenQuery,
+      processFinleyInput,
+      chatMessages,
+      lastDiscussedSymbol,
+      clearChatHistory,
+      tourState,
+      activeTourStep,
+      showFirstTimeTourPrompt,
+      startTour,
+      nextTourStep,
+      prevTourStep,
+      repeatTourStep,
+      pauseTour,
+      resumeTour,
+      exitTour,
+      dismissFirstTimeTour,
+      pendingConfirmation,
+      setPendingConfirmation,
       wakeWordActive,
       setWakeWordActive,
       wakeWordStatus,

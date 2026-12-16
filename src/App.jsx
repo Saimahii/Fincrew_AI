@@ -8,6 +8,7 @@ import { FinleyVoiceHUD } from './components/ui/FinleyVoiceHUD';
 import { AgentDetailModal } from './components/ui/AgentDetailModal';
 import { VoiceCommandsModal } from './components/ui/VoiceCommandsModal';
 import { FinleyChatDrawer } from './components/ui/FinleyChatDrawer';
+import { GuidedTourOverlay } from './components/ui/GuidedTourOverlay';
 import { Phase1VerificationView } from './components/views/Phase1VerificationView';
 import { Phase2DebateView } from './components/views/Phase2DebateView';
 import { Phase3WatcherStudio } from './components/views/Phase3WatcherStudio';
@@ -94,6 +95,9 @@ const MainContent = () => {
 
       {/* Floating Voice Commands Guide Modal */}
       <VoiceCommandsModal />
+
+      {/* Phase D: Scripted Guided Tour Overlay & First-Time Tour Prompt */}
+      <GuidedTourOverlay />
 
       {/* === FULLSCREEN ZEN 3D OVERLAY MODE === */}
       {isZenMode && (
@@ -564,7 +568,7 @@ const MainContent = () => {
           {/* 3. Footer */}
           <footer className="w-full py-6 border-t border-zinc-900 text-center text-xs font-mono text-zinc-500 space-y-1">
             <p>© 2026 FinCrew AI — Autonomous Multi-Agent Financial Cockpit.</p>
-            <p className="text-zinc-600 text-[10px]">Built with React 19, Three.js, Tailwind CSS, CrewAI, and yfinance (100% Free Open-Source).</p>
+            <p className="text-zinc-600 text-[10px]">Built with React 19, Three.js, Tailwind CSS, FastAPI, SQLAlchemy, and yfinance (100% Free Open-Source).</p>
           </footer>
 
           {/* 4. Sticky Bottom Voice HUD */}

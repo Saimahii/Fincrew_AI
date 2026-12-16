@@ -9,10 +9,13 @@ import {
   ShieldAlert,
   Play,
   VolumeX,
-  Headphones
+  Headphones,
+  AlertTriangle
 } from 'lucide-react';
 import { useFinCrew } from '../../context/FinCrewContext';
 import { sound } from '../../utils/soundEffects';
+import { ENV } from '../../config/env';
+import { deriveFinleyStatus, deriveFallbackBanner } from '../../utils/finleyStatus';
 
 export const FinleyVoiceHUD = () => {
   const {
@@ -20,6 +23,11 @@ export const FinleyVoiceHUD = () => {
     activeSpeakerPersona,
     finleyText,
     isListening,
+    isThinking,
+    isLiveConnected,
+    hasGeminiKey,
+    geminiModel,
+    lastFallbackState,
     triggerBargeIn,
     triggerPushToTalk,
     testSpeakerVoice,
@@ -37,6 +45,18 @@ export const FinleyVoiceHUD = () => {
     voiceMuted,
     setVoiceMuted
   } = useFinCrew();
+
+  const hasLocalApiKey = Boolean(
+    (typeof window !== 'undefined' && localStorage.getItem('fincrew_gemini_key')) || ENV.GEMINI_API_KEY
+  );
+  const hudStatus = deriveFinleyStatus({ isListening, isThinking, isSpeaking });
+  const fallbackBanner = deriveFallbackBanner({
+    isLiveConnected,
+    hasGeminiKey,
+    hasLocalApiKey,
+    lastFallbackState,
+    geminiModel,
+  });
 
   const handleMicEnableClick = () => {
     sound.playWakeChime();
@@ -159,13 +179,18 @@ export const FinleyVoiceHUD = () => {
 
         {/* Live Narration / Hearing Transcript Readout */}
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
-            {isListening ? (
+          <div className="flex items-center gap-2 flex-wrap">
+            {hudStatus.state === 'listening' ? (
               <span className="text-[10px] font-bold font-mono text-rose-400 uppercase tracking-wider flex items-center gap-1 animate-pulse">
                 <Mic className="w-3 h-3 text-rose-400" />
-                Listening to Mic:
+                Listening:
               </span>
-            ) : isSpeaking ? (
+            ) : hudStatus.state === 'thinking' ? (
+              <span className="text-[10px] font-bold font-mono text-cyan-300 uppercase tracking-wider flex items-center gap-1 animate-pulse">
+                <Sparkles className="w-3 h-3 text-cyan-400 animate-spin" />
+                Thinking:
+              </span>
+            ) : hudStatus.state === 'speaking' ? (
               <span className={`text-[10px] font-bold font-mono uppercase tracking-wider flex items-center gap-1 ${
                 activeSpeakerPersona === 'bull'
                   ? 'text-emerald-300'
@@ -178,12 +203,22 @@ export const FinleyVoiceHUD = () => {
                   ? 'Bull Agent Speaking:'
                   : activeSpeakerPersona === 'bear'
                     ? 'Bear Agent Speaking:'
-                    : 'Finley Speaking:'}
+                    : 'Speaking:'}
               </span>
             ) : (
               <span className="text-[10px] font-bold font-mono text-zinc-400 uppercase tracking-wider flex items-center gap-1">
                 <Headphones className="w-3 h-3 text-amber-400" />
-                Finley Assistant:
+                Finley Ready:
+              </span>
+            )}
+
+            {fallbackBanner.visible && (
+              <span
+                title={`${fallbackBanner.title}: ${fallbackBanner.reason}`}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/35 text-amber-300 text-[9px] font-mono font-bold"
+              >
+                <AlertTriangle className="w-2.5 h-2.5" />
+                <span>Fallback Active</span>
               </span>
             )}
             

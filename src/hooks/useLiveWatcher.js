@@ -1,11 +1,12 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { sound } from '../utils/soundEffects';
+import { ENV } from '../config/env';
 
 /**
  * FinCrew AI — Phase 3 Stateful Live Watcher Hook
- * Locks a verified price & sentiment baseline for the active asset, runs configurable
- * live background scans via fetchLiveMarketData, computes real |ΔP|, and triggers
- * alerts + Finley voice announcements only when materiality thresholds are breached.
+ * Syncs baseline rules and alerts with FastAPI + SQLAlchemy persistence when online,
+ * runs real server-side WatcherAgent scans via POST /api/watcher/scan/{symbol},
+ * and falls back cleanly to client-side delta evaluation if backend is offline.
  */
 export const useLiveWatcher = ({
   activeTicker,
@@ -44,24 +45,77 @@ export const useLiveWatcher = ({
 
   // Keep latest thresholds & baseline in refs for clean interval callbacks
   const baselineRef = useRef(baseline);
-  const thresholdsRef = useRef({ priceThreshold, sentimentThreshold });
+  const thresholdsRef = useRef({ priceThreshold, sentimentThreshold, pollIntervalSec });
   baselineRef.current = baseline;
-  thresholdsRef.current = { priceThreshold, sentimentThreshold };
+  thresholdsRef.current = { priceThreshold, sentimentThreshold, pollIntervalSec };
 
-  // Re-lock baseline automatically whenever user switches active ticker
+  const persistWatcherRule = useCallback(async (symbol, basePrice, baseSentiment, activeFlag) => {
+    if (!basePrice || basePrice <= 0) return;
+    try {
+      const { priceThreshold: pThresh, sentimentThreshold: sThresh, pollIntervalSec: pollSec } = thresholdsRef.current;
+      await fetch(`${ENV.API_BASE_URL}/api/watcher/rules`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol,
+          baselinePrice: Number(basePrice),
+          baselineSentiment: Math.round(Number(baseSentiment) || 70),
+          priceThreshold: Number(pThresh),
+          sentimentThreshold: Math.round(Number(sThresh)),
+          pollIntervalSec: Math.round(Number(pollSec)),
+          isActive: Boolean(activeFlag),
+        }),
+      });
+    } catch (e) {}
+  }, []);
+
+  // Load persisted rule & alerts from backend when switching ticker (with seamless local fallback)
   useEffect(() => {
+    let cancelled = false;
     const newPrice = parsePriceNumber(tickerData?.price);
     const newSentiment = Number(tickerData?.sentiment || 70);
-    const nextBase = {
+    setBaseline({
       symbol: activeTicker,
       price: newPrice,
       sentiment: newSentiment,
       lockedAt: new Date().toLocaleTimeString(),
-    };
-    setBaseline(nextBase);
+    });
     setLiveDeltaPct(0);
     setLiveSentimentDelta(0);
     setScanCount(0);
+
+    (async () => {
+      try {
+        const [rulesRes, alertsRes] = await Promise.all([
+          fetch(`${ENV.API_BASE_URL}/api/watcher/rules`),
+          fetch(`${ENV.API_BASE_URL}/api/watcher/alerts?symbol=${encodeURIComponent(activeTicker)}&limit=20`),
+        ]);
+        if (cancelled) return;
+
+        if (rulesRes.ok) {
+          const rulesData = await rulesRes.json();
+          const savedRule = (rulesData.rules || []).find((r) => r.symbol === activeTicker);
+          if (savedRule && savedRule.baselinePrice > 0) {
+            setBaseline({
+              symbol: activeTicker,
+              price: savedRule.baselinePrice,
+              sentiment: savedRule.baselineSentiment,
+              lockedAt: savedRule.lockedAt ? new Date(savedRule.lockedAt).toLocaleTimeString() : new Date().toLocaleTimeString(),
+            });
+          }
+        }
+        if (alertsRes.ok) {
+          const alertsData = await alertsRes.json();
+          if (Array.isArray(alertsData.alerts) && alertsData.alerts.length > 0) {
+            setActiveAlerts(alertsData.alerts);
+          }
+        }
+      } catch (e) {}
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [activeTicker]);
 
   const lockBaselineNow = useCallback(() => {
@@ -79,6 +133,8 @@ export const useLiveWatcher = ({
     setLiveSentimentDelta(0);
     sound.playBeep(760);
 
+    persistWatcherRule(activeTicker, currentPrice, currentSentiment, isRadarRunning);
+
     setActiveAlerts((prev) => [
       {
         id: Date.now() + Math.random(),
@@ -90,17 +146,53 @@ export const useLiveWatcher = ({
       ...prev.slice(0, 20),
     ]);
     addEvent(3, 'Watcher Agent', `Relocked live baseline for ${activeTicker} at ${tickerData?.price}.`, 'watcher');
-  }, [activeTicker, tickerData, parsePriceNumber, addEvent]);
+  }, [activeTicker, tickerData, parsePriceNumber, addEvent, persistWatcherRule, isRadarRunning]);
 
   const runLiveScan = useCallback(async () => {
     setIsScanningNow(true);
     try {
+      const nowTime = new Date().toLocaleTimeString();
+      const base = baselineRef.current;
+
+      // Sync current rule thresholds & try authoritative server-side WatcherAgent scan first
+      await persistWatcherRule(activeTicker, base.price, base.sentiment, true);
+      try {
+        const scanRes = await fetch(`${ENV.API_BASE_URL}/api/watcher/scan/${encodeURIComponent(activeTicker)}`, {
+          method: 'POST',
+        });
+        if (scanRes.ok) {
+          const scanBody = await scanRes.json();
+          const ev = scanBody.evaluation;
+          setLiveDeltaPct(Number(ev.deltaPct));
+          setLiveSentimentDelta(Math.round(Number(ev.sentimentDelta)));
+          setLastScanTime(nowTime);
+          setScanCount((c) => c + 1);
+
+          if (ev.breached) {
+            sound.playAlert();
+            addEvent(3, 'Watcher Alert', `⚠️ ${activeTicker}: ${ev.message}`, 'alert', ev.latencyMs);
+            speakFinley(`Watcher alert for ${activeTicker}! ${ev.message}`);
+            const alertItem = scanBody.alertSaved || {
+              id: Date.now() + Math.random(),
+              time: nowTime,
+              type: ev.alertType,
+              msg: ev.message,
+              triggered: true,
+            };
+            setActiveAlerts((prev) => [alertItem, ...prev.slice(0, 20)]);
+          } else {
+            addEvent(3, 'Watcher Scan', ev.message, 'watcher', ev.latencyMs);
+          }
+          return;
+        }
+      } catch (e) {
+        // Backend offline — fall through cleanly to client-side evaluation
+      }
+
       const freshData = await fetchLiveMarketData(activeTicker);
       const freshPrice = parsePriceNumber(freshData?.price);
       const freshSentiment = Number(freshData?.sentiment || 70);
-      const nowTime = new Date().toLocaleTimeString();
 
-      const base = baselineRef.current;
       const basePrice = base.price > 0 ? base.price : freshPrice;
       const deltaPct = basePrice > 0 ? ((freshPrice - basePrice) / basePrice) * 100 : 0;
       const sentDelta = freshSentiment - base.sentiment;
@@ -146,7 +238,7 @@ export const useLiveWatcher = ({
     } finally {
       setIsScanningNow(false);
     }
-  }, [activeTicker, fetchLiveMarketData, parsePriceNumber, addEvent, speakFinley]);
+  }, [activeTicker, fetchLiveMarketData, parsePriceNumber, addEvent, speakFinley, persistWatcherRule]);
 
   // Real Background Polling Timer (cleans up automatically on stop or unmount)
   useEffect(() => {
@@ -163,6 +255,8 @@ export const useLiveWatcher = ({
   const toggleRadar = useCallback(() => {
     setIsRadarRunning((prev) => {
       const next = !prev;
+      const base = baselineRef.current;
+      persistWatcherRule(activeTicker, base.price, base.sentiment, next);
       if (next) {
         sound.playSuccess();
         addEvent(3, 'Watcher Agent', `Live 24/7 Radar STARTED for ${activeTicker} (polling every ${pollIntervalSec}s).`, 'success');
@@ -172,7 +266,7 @@ export const useLiveWatcher = ({
       }
       return next;
     });
-  }, [activeTicker, pollIntervalSec, addEvent]);
+  }, [activeTicker, pollIntervalSec, addEvent, persistWatcherRule]);
 
   const simulateShock = useCallback(() => {
     sound.playAlert();
@@ -183,6 +277,19 @@ export const useLiveWatcher = ({
     setLiveDeltaPct(shockPct);
     addEvent(3, 'Watcher Agent', shockAlert, 'alert');
     speakFinley(`Watcher alert triggered for ${activeTicker}! An anomalous price move of plus ${shockPct} percent crossed your ${priceThreshold} percent threshold.`);
+
+    // Persist simulated alert to DB if online
+    fetch(`${ENV.API_BASE_URL}/api/watcher/alerts`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        symbol: activeTicker,
+        type: 'Simulated Shock Breach',
+        msg: `${activeTicker} surged +${shockPct}%, exceeding configured materiality threshold (±${priceThreshold}%).`,
+        deltaPct: shockPct,
+        triggered: true,
+      }),
+    }).catch(() => {});
 
     setActiveAlerts((prev) => [
       {

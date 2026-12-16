@@ -142,7 +142,7 @@ export const Phase1VerificationView = () => {
             <FileCheck className="w-4 h-4 text-amber-400" />
             <span>Claim-by-Claim Verification Grounding Ledger</span>
           </h3>
-          <span className="text-[11px] font-mono text-zinc-400 hidden sm:inline">Heuristic: 0-Hallucination SEC Grounding</span>
+          <span className="text-[11px] font-mono text-zinc-400 hidden sm:inline">Heuristic: 0-Hallucination Exchange &amp; RSS Grounding</span>
         </div>
 
         <div className="overflow-x-auto">

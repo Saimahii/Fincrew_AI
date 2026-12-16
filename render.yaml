@@ -1,0 +1,24 @@
+# Render Blueprint — FinCrew AI FastAPI Backend (Free Tier)
+# Connect this repo on https://dashboard.render.com/blueprints
+services:
+  - type: web
+    name: fincrew-ai-backend
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: GEMINI_MODEL
+        value: gemini-3.6-flash
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: WATCHER_BG_ENABLED
+        value: "false"

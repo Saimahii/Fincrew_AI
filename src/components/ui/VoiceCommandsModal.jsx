@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   X, 
   Mic, 
@@ -24,6 +24,15 @@ export const VoiceCommandsModal = () => {
   } = useFinCrew();
 
   const [activeTab, setActiveTab] = useState('all');
+
+  useEffect(() => {
+    if (!isVoiceGuideOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') setIsVoiceGuideOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isVoiceGuideOpen, setIsVoiceGuideOpen]);
 
   if (!isVoiceGuideOpen) return null;
 
@@ -116,6 +125,7 @@ export const VoiceCommandsModal = () => {
 
   const handleTestCommand = (cmd) => {
     sound.playWakeChime();
+    setIsVoiceGuideOpen(false);
     handleSpokenQuery(cmd);
   };
 

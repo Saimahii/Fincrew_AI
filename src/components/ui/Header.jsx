@@ -14,7 +14,8 @@ import {
   Briefcase,
   Wifi,
   WifiOff,
-  RefreshCw
+  RefreshCw,
+  HelpCircle
 } from 'lucide-react';
 import { useFinCrew } from '../../context/FinCrewContext';
 import { sound } from '../../utils/soundEffects';
@@ -32,8 +33,15 @@ export const Header = ({ isZenMode = false, onToggleZen }) => {
     isLiveConnected,
     backendLatencyMs,
     isCheckingBackend,
-    checkBackendHealth
+    checkBackendHealth,
+    tourState,
+    activeTourStep,
+    startTour,
+    exitTour
   } = useFinCrew();
+
+  const highlightTarget = tourState?.active && !tourState?.paused ? activeTourStep?.highlightTarget : null;
+  const tourHighlightRing = 'ring-2 ring-amber-300 ring-offset-2 ring-offset-[#06060A] shadow-[0_0_24px_rgba(251,191,36,0.85)]';
 
   const navTabs = [
     { id: '3d', label: '3D Stage', icon: Sparkles },
@@ -81,6 +89,7 @@ export const Header = ({ isZenMode = false, onToggleZen }) => {
           {navTabs.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeView === tab.id;
+            const isHighlighted = highlightTarget === `nav-${tab.id}`;
             return (
               <button
                 key={tab.id}
@@ -92,7 +101,7 @@ export const Header = ({ isZenMode = false, onToggleZen }) => {
                   isActive
                     ? 'bg-gradient-to-r from-amber-400 to-yellow-500 text-slate-950 font-extrabold shadow-[0_0_15px_rgba(212,175,55,0.6)]'
                     : 'text-zinc-400 hover:text-amber-200 hover:bg-zinc-900/80'
-                }`}
+                } ${isHighlighted ? tourHighlightRing : ''}`}
               >
                 <Icon className="w-3.5 h-3.5" />
                 <span>{tab.label}</span>
@@ -156,10 +165,29 @@ export const Header = ({ isZenMode = false, onToggleZen }) => {
               isRunningPipeline
                 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 animate-pulse cursor-not-allowed'
                 : 'bg-gradient-to-r from-amber-400 via-yellow-500 to-amber-600 text-slate-950 shadow-[0_0_20px_rgba(212,175,55,0.4)] hover:shadow-[0_0_30px_rgba(212,175,55,0.7)] hover:scale-105 active:scale-95'
-            }`}
+            } ${highlightTarget === 'run-pipeline' ? tourHighlightRing : ''}`}
           >
             <Play className={`w-3.5 h-3.5 ${isRunningPipeline ? 'animate-spin' : 'fill-slate-950'}`} />
             <span className="hidden sm:inline">{isRunningPipeline ? 'Running...' : 'Run Pipeline'}</span>
+          </button>
+
+          <button
+            onClick={() => {
+              sound.playBeep(760);
+              if (tourState?.active) {
+                exitTour();
+              } else {
+                startTour('all');
+              }
+            }}
+            title={tourState?.active ? "Exit Guided Tour" : "Help & Interactive Guided Tour"}
+            className={`p-2 rounded-xl border transition-all ${
+              tourState?.active
+                ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                : 'bg-amber-500/10 text-amber-300 border-amber-500/30 hover:bg-amber-500/20 shadow-sm'
+            } ${highlightTarget === 'help-tour' ? tourHighlightRing : ''}`}
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
           </button>
 
           <button
