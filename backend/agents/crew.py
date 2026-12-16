@@ -16,14 +16,14 @@ import feedparser
 import pandas as pd
 import yfinance as yf
 
-try:
-    from quant_engine import compute_market_metrics
-    from sentiment_debate import analyze_headline_sentiment, build_grounded_debate
-    from pdf_report import generate_investment_memo_pdf
-except ImportError:
+if __package__ and __package__.startswith("backend."):
     from backend.quant_engine import compute_market_metrics
     from backend.sentiment_debate import analyze_headline_sentiment, build_grounded_debate
     from backend.pdf_report import generate_investment_memo_pdf
+else:
+    from quant_engine import compute_market_metrics
+    from sentiment_debate import analyze_headline_sentiment, build_grounded_debate
+    from pdf_report import generate_investment_memo_pdf
 
 logger = logging.getLogger("fincrew.agents")
 

@@ -16,10 +16,10 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-try:
-    from database import Base, DEFAULT_WORKSPACE_ID, DEFAULT_CASH_USD, DEFAULT_CASH_INR
-except ImportError:
+if __package__:
     from backend.database import Base, DEFAULT_WORKSPACE_ID, DEFAULT_CASH_USD, DEFAULT_CASH_INR
+else:
+    from database import Base, DEFAULT_WORKSPACE_ID, DEFAULT_CASH_USD, DEFAULT_CASH_INR
 
 
 def _utcnow() -> datetime:

@@ -10,13 +10,13 @@ from typing import Generator
 import logging
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.orm import declarative_base, sessionmaker, Session
+from sqlalchemy.orm import DeclarativeBase, sessionmaker, Session
 from sqlalchemy.pool import StaticPool
 
-try:
-    from env_loader import load_project_env, get_env
-except ImportError:
+if __package__:
     from backend.env_loader import load_project_env, get_env
+else:
+    from env_loader import load_project_env, get_env
 
 logger = logging.getLogger("fincrew.database")
 
@@ -26,7 +26,9 @@ DEFAULT_WORKSPACE_ID = "default"
 DEFAULT_CASH_USD = 100000.0
 DEFAULT_CASH_INR = 1000000.0
 
-Base = declarative_base()
+
+class Base(DeclarativeBase):
+    pass
 
 
 def _resolve_database_url(override_url: str | None = None) -> str:
@@ -91,12 +93,12 @@ def get_db() -> Generator[Session, None, None]:
 
 def init_db() -> None:
     """Creates all tables and seeds the single default workspace portfolio if missing."""
-    try:
-        import models  # noqa: F401
-        from models import Portfolio
-    except ImportError:
+    if __package__:
         import backend.models  # noqa: F401
         from backend.models import Portfolio
+    else:
+        import models  # noqa: F401
+        from models import Portfolio
 
     Base.metadata.create_all(bind=engine)
 

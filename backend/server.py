@@ -28,24 +28,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 import yfinance as yf
 
-try:
-    from env_loader import load_project_env, get_env
-    from quant_engine import compute_market_metrics
-    from quant_forecast import run_monte_carlo_gbm
-    from sentiment_debate import analyze_headline_sentiment, build_grounded_debate, synthesize_user_verdict
-    from agents import FinleyOrchestrator, ReportWriterAgent, WatcherAgent
-    from finley_brain import assist_with_finley, clear_finley_caches, resolve_ticker_query
-    from database import (
-        DEFAULT_CASH_INR,
-        DEFAULT_CASH_USD,
-        DEFAULT_WORKSPACE_ID,
-        check_db_health,
-        create_session,
-        get_db,
-        init_db,
-    )
-    from models import AnalysisRun, ChatMessage, DebateSession, Holding, Portfolio, Trade, WatcherAlert, WatcherRule
-except ImportError:
+if __package__:
     from backend.env_loader import load_project_env, get_env
     from backend.quant_engine import compute_market_metrics
     from backend.quant_forecast import run_monte_carlo_gbm
@@ -62,6 +45,23 @@ except ImportError:
         init_db,
     )
     from backend.models import AnalysisRun, ChatMessage, DebateSession, Holding, Portfolio, Trade, WatcherAlert, WatcherRule
+else:
+    from env_loader import load_project_env, get_env
+    from quant_engine import compute_market_metrics
+    from quant_forecast import run_monte_carlo_gbm
+    from sentiment_debate import analyze_headline_sentiment, build_grounded_debate, synthesize_user_verdict
+    from agents import FinleyOrchestrator, ReportWriterAgent, WatcherAgent
+    from finley_brain import assist_with_finley, clear_finley_caches, resolve_ticker_query
+    from database import (
+        DEFAULT_CASH_INR,
+        DEFAULT_CASH_USD,
+        DEFAULT_WORKSPACE_ID,
+        check_db_health,
+        create_session,
+        get_db,
+        init_db,
+    )
+    from models import AnalysisRun, ChatMessage, DebateSession, Holding, Portfolio, Trade, WatcherAlert, WatcherRule
 
 # Configure structured logging
 logging.basicConfig(
